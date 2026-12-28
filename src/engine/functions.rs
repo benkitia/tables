@@ -204,16 +204,15 @@ impl Args<'_, '_> {
 
     /// The numbers in arguments `from..`. Text and booleans inside ranges are skipped; ones
     /// written as arguments are converted.
-    fn nums(&self, from: usize) -> Res<Vec<f64>> {
-        let mut out = Vec::new();
+    fn each_num(&self, from: usize, mut visit: impl FnMut(f64)) -> Res<()> {
         for e in self.args.iter().skip(from) {
             match self.env.arg(e) {
-                Arg::Missing => out.push(0.0),
-                Arg::Val(v) => out.push(v.as_num()?),
+                Arg::Missing => visit(0.0),
+                Arg::Val(v) => visit(v.as_num()?),
                 Arg::Range(r) => {
                     for (_, v) in self.env.filled(r) {
                         match v {
-                            Value::Num(n) => out.push(*n),
+                            Value::Num(n) => visit(*n),
                             Value::Err(e) => return Err(*e),
                             _ => {}
                         }
@@ -221,7 +220,19 @@ impl Args<'_, '_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn nums(&self, from: usize) -> Res<Vec<f64>> {
+        let mut out = Vec::new();
+        self.each_num(from, |n| out.push(n))?;
         Ok(out)
+    }
+
+    fn reduce(&self, combine: impl Fn(f64, f64) -> f64) -> Res<Value> {
+        let mut result = None;
+        self.each_num(0, |n| result = Some(result.map_or(n, |r| combine(r, n))))?;
+        Ok(Value::num(result.unwrap_or(0.0)))
     }
 
     /// Every value from arguments `from..`, row by row, skipping empty cells.
@@ -231,14 +242,56 @@ impl Args<'_, '_> {
             match self.env.arg(e) {
                 Arg::Missing => out.push(Value::Empty),
                 Arg::Val(v) => out.push(v),
-                Arg::Range(r) => {
-                    let mut cells: Vec<_> = self.env.filled(r).collect();
-                    cells.sort_by_key(|(p, _)| (p.row, p.col));
-                    out.extend(cells.into_iter().map(|(_, v)| v.clone()));
-                }
+                Arg::Range(r) => out.extend(self.row_order(r).cloned()),
             }
         }
         out
+    }
+
+    fn row_order(&self, r: Rect) -> impl Iterator<Item = &Value> {
+        let mut cells: Vec<_> = self.env.filled(r).collect();
+        cells.sort_by_key(|(p, _)| (p.row, p.col));
+        cells.into_iter().map(|(_, v)| v)
+    }
+
+    fn join(&self, from: usize, sep: &str, skip: bool) -> Res<Value> {
+        let mut out = String::new();
+        let mut first = true;
+        let mut push = |v: &Value| -> Res<()> {
+            let s = v.as_text()?;
+            if skip && s.is_empty() {
+                return Ok(());
+            }
+            let between = if first { "" } else { sep };
+            check_len(out.len() + between.len() + s.len())?;
+            out.push_str(between);
+            out.push_str(&s);
+            first = false;
+            Ok(())
+        };
+        for e in self.args.iter().skip(from) {
+            match self.env.arg(e) {
+                Arg::Missing => push(&Value::Empty)?,
+                Arg::Val(v) => push(&v)?,
+                // With a nonempty separator, even all blanks hit the length limit quickly.
+                Arg::Range(r) if !skip && !sep.is_empty() => {
+                    for p in r.iter() {
+                        push(&self.env.get(p))?;
+                    }
+                }
+                Arg::Range(r) if r.cols() == 1 || r.rows() == 1 => {
+                    for (_, v) in self.env.filled(r) {
+                        push(v)?;
+                    }
+                }
+                Arg::Range(r) => {
+                    for v in self.row_order(r) {
+                        push(v)?;
+                    }
+                }
+            }
+        }
+        Ok(Value::text(out))
     }
 
     fn bools(&self) -> Res<Vec<bool>> {
@@ -251,8 +304,8 @@ impl Args<'_, '_> {
         if out.is_empty() { Err(BAD) } else { Ok(out) }
     }
 
-    /// The offsets matching every `range, criterion` pair from argument `from` on.
-    fn matching(&self, from: usize) -> Res<Vec<(u32, u32)>> {
+    /// Aligned range and criterion pairs, starting at argument `from`.
+    fn criteria(&self, from: usize) -> Res<Vec<(Rect, Criterion)>> {
         if self.len() <= from || !(self.len() - from).is_multiple_of(2) {
             return Err(BAD);
         }
@@ -267,44 +320,69 @@ impl Args<'_, '_> {
         {
             return Err(BAD);
         }
-        let offset = |r: Rect, p: Pos| (p.col - r.min.col, p.row - r.min.row);
-        let at = |r: Rect, o: (u32, u32)| self.env.get(Pos::new(r.min.col + o.0, r.min.row + o.1));
-        // Start from a criterion only filled cells can meet when there is one.
-        let lead = pairs.iter().position(|(_, c)| !c.matches(&Value::Empty));
-        let hits: Vec<(u32, u32)> = match lead {
-            Some(i) => {
-                let (r, c) = &pairs[i];
-                self.env
-                    .filled(*r)
-                    .filter(|(_, v)| c.matches(v))
-                    .map(|(p, _)| offset(*r, p))
-                    .collect()
+        Ok(pairs)
+    }
+
+    fn matches_at(&self, pairs: &[(Rect, Criterion)], base: Pos, p: Pos) -> bool {
+        pairs.iter().all(|(r, c)| {
+            let at = Pos::new(
+                r.min.col + (p.col - base.col),
+                r.min.row + (p.row - base.row),
+            );
+            c.matches(&self.env.get(at))
+        })
+    }
+
+    fn count_matching(&self) -> Res<usize> {
+        let mut pairs = self.criteria(0)?;
+        if let Some(i) = pairs.iter().position(|(_, c)| !c.matches(&Value::Empty)) {
+            // Only filled cells in this range can match.
+            let (r, c) = pairs.swap_remove(i);
+            return Ok(self
+                .env
+                .filled(r)
+                .filter(|(p, v)| c.matches(v) && self.matches_at(&pairs, r.min, *p))
+                .count());
+        }
+        // Every blank matches, including those beyond the last used cell. Subtract
+        // each position that fails at least one criterion just once.
+        let r = pairs[0].0;
+        let total = (r.cols() * r.rows()) as usize;
+        if let [(r, c)] = &pairs[..] {
+            return Ok(total - self.env.filled(*r).filter(|(_, v)| !c.matches(v)).count());
+        }
+        let mut misses = std::collections::HashSet::new();
+        for (r, c) in pairs {
+            for (p, v) in self.env.filled(r) {
+                if !c.matches(v) {
+                    misses.insert((p.col - r.min.col, p.row - r.min.row));
+                }
             }
-            None => self
-                .env
-                .clip(shape)
-                .map_or_else(Vec::new, |r| r.iter().map(|p| offset(shape, p)).collect()),
-        };
-        Ok(hits
-            .into_iter()
-            .filter(|o| pairs.iter().all(|(r, c)| c.matches(&at(*r, *o))))
-            .collect())
+        }
+        Ok(total - misses.len())
     }
 
-    /// The numbers in `target` at the offsets that match.
+    /// Only filled cells in the target can contribute a number or an error.
     fn matched_nums(&self, target: Rect, from: usize) -> Res<Vec<f64>> {
-        self.nums_at(target, self.matching(from)?)
-    }
-
-    fn nums_at(&self, target: Rect, hits: Vec<(u32, u32)>) -> Res<Vec<f64>> {
+        let pairs = self.criteria(from)?;
+        let shape = pairs[0].0;
+        let end = Pos::new(
+            target.min.col + shape.cols() - 1,
+            target.min.row + shape.rows() - 1,
+        );
+        // SUMIF and AVERAGEIF use the target's top left as an anchor. The multi-
+        // criterion functions require all ranges to be the same size.
+        if from != 0 && target.max != end {
+            return Err(BAD);
+        }
         let mut out = Vec::new();
-        for (c, r) in hits {
-            match self
-                .env
-                .get(Pos::new(target.min.col + c, target.min.row + r))
-            {
-                Value::Num(n) => out.push(n),
-                Value::Err(e) => return Err(e),
+        for (p, v) in self.env.filled(Rect::new(target.min, end)) {
+            if !self.matches_at(&pairs, target.min, p) {
+                continue;
+            }
+            match v {
+                Value::Num(n) => out.push(*n),
+                Value::Err(e) => return Err(*e),
                 _ => {}
             }
         }
@@ -396,6 +474,7 @@ impl Criterion {
         let same = match (&self.pattern, v) {
             (Some(p), Value::Text(s)) => wildcard(p, &s.to_lowercase().chars().collect::<Vec<_>>()),
             (Some(_), _) => false,
+            (None, Value::Text(s)) if s.is_empty() && self.want == Value::Empty => true,
             (None, Value::Empty) => {
                 matches!(&self.want, Value::Empty)
                     || matches!(&self.want, Value::Text(s) if s.is_empty())
@@ -483,7 +562,7 @@ fn sorted(mut ns: Vec<f64>) -> Vec<f64> {
 /// Clears binary noise before a floor or ceiling, so `FLOOR(0.3, 0.1)` is 0.3.
 fn steps(n: f64, step: f64) -> f64 {
     let q = n / step;
-    if (q - q.round()).abs() < 1e-9 {
+    if (q - q.round()).abs() <= (q.abs() * f64::EPSILON).min(1e-9) {
         q.round()
     } else {
         q
@@ -509,7 +588,7 @@ fn add_months(serial: f64, months: i64) -> Res<f64> {
     Ok(date::serial(y, m, d.min(date::days_in_month(y, m))))
 }
 
-fn check_len(n: usize) -> Res<()> {
+pub(super) fn check_len(n: usize) -> Res<()> {
     if n > MAX_TEXT { Err(BAD) } else { Ok(()) }
 }
 
@@ -523,25 +602,33 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
     };
     match name {
         // Totals
-        "SUM" => num(a.nums(0)?.iter().sum()),
-        "PRODUCT" => {
-            let ns = a.nums(0)?;
-            num(if ns.is_empty() {
-                0.0
-            } else {
-                ns.iter().product()
-            })
+        "SUM" => a.reduce(|x, y| x + y),
+        "PRODUCT" => a.reduce(|x, y| x * y),
+        "MIN" => a.reduce(f64::min),
+        "MAX" => a.reduce(f64::max),
+        "AVERAGE" => {
+            let (mut sum, mut n) = (0.0, 0usize);
+            a.each_num(0, |v| {
+                sum += v;
+                n += 1;
+            })?;
+            if n == 0 {
+                return Err(ErrorKind::Div0);
+            }
+            num(sum / n as f64)
         }
-        "AVERAGE" => num(mean(&a.nums(0)?)?),
-        "MIN" => num(a.nums(0)?.into_iter().reduce(f64::min).unwrap_or(0.0)),
-        "MAX" => num(a.nums(0)?.into_iter().reduce(f64::max).unwrap_or(0.0)),
-        "COUNT" => count(
-            a.values(0)
-                .iter()
-                .filter(|v| matches!(v, Value::Num(_)))
-                .count(),
-        ),
-        "COUNTA" => count(a.values(0).len()),
+        "COUNT" | "COUNTA" => {
+            let keep = |v: &Value| name == "COUNTA" || matches!(v, Value::Num(_));
+            let mut n = 0;
+            for e in args {
+                n += match env.arg(e) {
+                    Arg::Missing => usize::from(keep(&Value::Empty)),
+                    Arg::Val(v) => usize::from(keep(&v)),
+                    Arg::Range(r) => env.filled(r).filter(|(_, v)| keep(v)).count(),
+                };
+            }
+            count(n)
+        }
         "COUNTBLANK" => {
             let r = a.range(0)?;
             let filled = env
@@ -561,10 +648,15 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
         }
         "MODE" => {
             let ns = a.nums(0)?;
-            let tally = |n: f64| ns.iter().filter(|m| **m == n).count();
-            let mut best: Option<(f64, usize)> = None;
+            // Count once, then keep the first number in input order in a tie.
+            let key = |n: f64| if n == 0.0 { 0 } else { n.to_bits() };
+            let mut counts = std::collections::HashMap::new();
             for &n in &ns {
-                let c = tally(n);
+                *counts.entry(key(n)).or_insert(0usize) += 1;
+            }
+            let mut best: Option<(f64, usize)> = None;
+            for n in ns {
+                let c = counts[&key(n)];
                 if c > best.map_or(1, |b| b.1) {
                     best = Some((n, c));
                 }
@@ -636,16 +728,15 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
         }
 
         // Conditional totals
-        "COUNTIF" if a.len() == 2 => count(a.matching(0)?.len()),
-        "COUNTIFS" => count(a.matching(0)?.len()),
+        "COUNTIF" if a.len() == 2 => count(a.count_matching()?),
+        "COUNTIFS" => count(a.count_matching()?),
         "SUMIF" | "AVERAGEIF" if matches!(a.len(), 2 | 3) => {
             let target = a.range(if a.len() == 3 { 2 } else { 0 })?;
-            let hits = Args {
+            let ns = Args {
                 env,
                 args: &args[..2],
             }
-            .matching(0)?;
-            let ns = a.nums_at(target, hits)?;
+            .matched_nums(target, 0)?;
             num(if name == "SUMIF" {
                 ns.iter().sum()
             } else {
@@ -865,29 +956,8 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
         "COLUMNS" => num(f64::from(a.range(0)?.cols())),
 
         // Text
-        "CONCAT" | "CONCATENATE" => {
-            let mut out = String::new();
-            for v in a.values(0) {
-                out.push_str(&v.as_text()?);
-                check_len(out.len())?;
-            }
-            text(out)
-        }
-        "TEXTJOIN" => {
-            let (sep, skip) = (a.text(0)?, a.val(1)?.as_bool()?);
-            let parts: Vec<String> = a
-                .values(2)
-                .iter()
-                .map(|v| v.as_text().map(|s| s.to_string()))
-                .collect::<Res<_>>()?;
-            text(
-                parts
-                    .into_iter()
-                    .filter(|p| !skip || !p.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(&sep),
-            )
-        }
+        "CONCAT" | "CONCATENATE" => a.join(0, "", true),
+        "TEXTJOIN" => a.join(2, &a.text(0)?, a.val(1)?.as_bool()?),
         "LEFT" | "RIGHT" => {
             let s: Vec<char> = a.text(0)?.chars().collect();
             let n = if a.has(1) { a.int(1)? } else { 1 };
@@ -937,7 +1007,9 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
             if from.is_empty() {
                 return text(s);
             }
-            check_len(s.len() + s.matches(&from).count().saturating_mul(to.len()))?;
+            let hits = s.matches(&from).count();
+            let kept = s.len() - hits * from.len();
+            check_len(kept.saturating_add(hits.saturating_mul(to.len())))?;
             text(s.replace(&from, &to))
         }
         "REPT" => {
@@ -990,10 +1062,12 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
         "YEAR" => num(civil(a.num(0)?)?.0 as f64),
         "MONTH" => num(civil(a.num(0)?)?.1 as f64),
         "DAY" => num(civil(a.num(0)?)?.2 as f64),
-        "HOUR" => num((a.num(0)?.rem_euclid(1.0) * 24.0 + 1e-9).floor()),
-        "MINUTE" => num((a.num(0)?.rem_euclid(1.0) * 1440.0 + 1e-6).floor() % 60.0),
+        "HOUR" => num(f64::from(date::minutes(a.num(0)?) / 60)),
+        "MINUTE" => num(f64::from(date::minutes(a.num(0)?) % 60)),
         "WEEKDAY" => {
-            let day = date::weekday(a.num(0)?);
+            let serial = a.num(0)?;
+            civil(serial)?;
+            let day = date::weekday(serial);
             match a.num_or(1, 1.0)? as i64 {
                 1 => num((day + 1) as f64),
                 2 => num(((day + 6) % 7 + 1) as f64),

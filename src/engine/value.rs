@@ -225,7 +225,10 @@ fn parse_number(s: &str) -> Option<f64> {
         return None;
     }
     let n: f64 = if s.contains(',') {
-        let whole = s.split('.').next()?;
+        let whole = s.split(['.', 'e', 'E']).next()?;
+        if s[whole.len()..].contains(',') {
+            return None;
+        }
         let mut groups = whole.split(',');
         let first = groups.next()?;
         if first.is_empty() || first.len() > 3 || groups.any(|g| g.len() != 3) {
@@ -295,8 +298,9 @@ pub fn round_half_up(n: f64, places: i32) -> f64 {
     if !scaled.is_finite() || scaled.abs() >= 1e15 {
         return n;
     }
-    let nudged = scaled + scaled.signum() * scaled.abs().max(1.0) * 1e-15 * 2.0;
-    let r = nudged.round();
+    // One representable step corrects a midpoint just below a half. A percentage
+    // of the magnitude can add whole units to a large integer.
+    let r = scaled.abs().next_up().round().copysign(n);
     if places >= 0 { r / scale } else { r * scale }
 }
 

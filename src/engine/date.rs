@@ -83,18 +83,21 @@ fn valid(y: i64, m: i64, d: i64) -> Option<f64> {
 
 /// Reads `2026-12-21`, `12/21/2026`, `12/21/26`, `Dec 21, 2026`, and `21 Dec 2026`.
 pub fn parse(s: &str) -> Option<f64> {
+    // Every text cell passes through here. A date has exactly three parts.
+    fn three<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<[&'a str; 3]> {
+        let fields = [parts.next()?, parts.next()?, parts.next()?];
+        parts.next().is_none().then_some(fields)
+    }
     let num = |p: &str| {
         (!p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
             .then(|| p.parse::<i64>().ok())?
     };
-    let split =
-        |sep: char| -> Option<[&str; 3]> { s.split(sep).collect::<Vec<_>>().try_into().ok() };
-    if let Some([y, m, d]) = split('-')
+    if let Some([y, m, d]) = three(s.split('-'))
         && y.len() == 4
     {
         return valid(num(y)?, num(m)?, num(d)?);
     }
-    if let Some([m, d, y]) = split('/') {
+    if let Some([m, d, y]) = three(s.split('/')) {
         let year = match y.len() {
             4 => num(y)?,
             2 => num(y).map(|y| if y < 50 { 2000 + y } else { 1900 + y })?,
@@ -102,12 +105,7 @@ pub fn parse(s: &str) -> Option<f64> {
         };
         return valid(year, num(m)?, num(d)?);
     }
-    let words: [&str; 3] = s
-        .split([' ', ','])
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .try_into()
-        .ok()?;
+    let words = three(s.split([' ', ',']).filter(|w| !w.is_empty()))?;
     let month = |w: &str| {
         (0..12)
             .find(|&i| w.eq_ignore_ascii_case(MONTHS[i]) || w.eq_ignore_ascii_case(MONTHS_LONG[i]))
@@ -124,11 +122,18 @@ pub fn parse(s: &str) -> Option<f64> {
     }
 }
 
+/// Minutes since midnight. Recover the clock's milliseconds before discarding
+/// seconds, since an exact hour can land a fraction of a millisecond short.
+pub fn minutes(serial: f64) -> u32 {
+    let ms = (serial.rem_euclid(1.0) * 86_400_000.0).round() as u32;
+    ms.min(86_399_999) / 60_000
+}
+
 /// `Dec 21, 2026`, with the time when the serial has one.
 pub fn display(serial: f64) -> Option<String> {
     let (y, m, d) = civil(serial)?;
     let date = format!("{} {d}, {y}", month_name(m));
-    let minutes = (serial.rem_euclid(1.0) * 1440.0).floor() as i64;
+    let minutes = minutes(serial);
     if minutes == 0 {
         return Some(date);
     }
