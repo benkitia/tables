@@ -290,6 +290,11 @@ pub fn grouped(n: f64, places: usize) -> String {
     out
 }
 
+/// Allow up to two representable steps of noise from scaling a decimal.
+pub(super) fn rounding_noise(n: f64, boundary: f64) -> bool {
+    n.to_bits().abs_diff(boundary.to_bits()) <= 2
+}
+
 /// Rounds halves away from zero at `places` decimals, treating `1.005` as the decimal it was
 /// typed as rather than the binary fraction just below it.
 pub fn round_half_up(n: f64, places: i32) -> f64 {
@@ -298,9 +303,10 @@ pub fn round_half_up(n: f64, places: i32) -> f64 {
     if !scaled.is_finite() || scaled.abs() >= 1e15 {
         return n;
     }
-    // One representable step corrects a midpoint just below a half. A percentage
-    // of the magnitude can add whole units to a large integer.
-    let r = scaled.abs().next_up().round().copysign(n);
+    let magnitude = scaled.abs();
+    let half = magnitude.floor() + 0.5;
+    let up = magnitude >= half || rounding_noise(magnitude, half);
+    let r = (magnitude.floor() + f64::from(up)).copysign(n);
     if places >= 0 { r / scale } else { r * scale }
 }
 

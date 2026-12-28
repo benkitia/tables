@@ -17,6 +17,62 @@ pub struct Computed {
 
 pub type Values = BTreeMap<Pos, Computed>;
 
+/// Add integer units when both decimals round-trip at the same scale.
+/// A later subtraction can magnify even a small error in a subtotal.
+pub(super) struct Sum {
+    units: f64,
+    scale: f64,
+}
+
+impl Sum {
+    pub fn new() -> Self {
+        Self {
+            units: 0.0,
+            scale: 1.0,
+        }
+    }
+
+    pub fn push(&mut self, n: f64) {
+        if self.scale == 0.0 || (self.scale == 1.0 && n.trunc() == n) {
+            self.units += n;
+            return;
+        }
+        let (mut prior, mut scale) = (self.units, self.scale);
+        while prior.abs() < 1e15 && scale <= 1e15 {
+            let units = (n * scale).round();
+            if units.abs() >= 1e15 {
+                break;
+            }
+            if units / scale == n {
+                self.units = prior + units;
+                self.scale = scale;
+                return;
+            }
+            prior *= 10.0;
+            scale *= 10.0;
+        }
+        // Beyond 15 digits, keep the original precision and stop probing.
+        self.units = self.total() + n;
+        self.scale = 0.0;
+    }
+
+    pub fn total(&self) -> f64 {
+        self.divided_by(1)
+    }
+
+    /// Divide only once so an average doesn't round the subtotal first.
+    pub fn divided_by(&self, count: usize) -> f64 {
+        self.units / (self.scale.max(1.0) * count as f64)
+    }
+}
+
+fn add(a: f64, b: f64) -> f64 {
+    let mut sum = Sum::new();
+    sum.push(a);
+    sum.push(b);
+    sum.total()
+}
+
 pub struct Env<'a> {
     pub values: &'a Values,
     /// One past the last row and column holding anything, bounding `A:A`.
@@ -111,8 +167,8 @@ impl Env<'_> {
             }
         }
         Ok(match op {
-            Op::Add => Value::num(a.as_num()? + b.as_num()?),
-            Op::Sub => Value::num(a.as_num()? - b.as_num()?),
+            Op::Add => Value::num(add(a.as_num()?, b.as_num()?)),
+            Op::Sub => Value::num(add(a.as_num()?, -b.as_num()?)),
             Op::Mul => Value::num(a.as_num()? * b.as_num()?),
             Op::Div => {
                 let d = b.as_num()?;
@@ -175,7 +231,12 @@ impl Env<'_> {
                     "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "CEILING" | "FLOOR" | "INT" | "TRUNC"
                     | "ABS" | "LARGE" | "SMALL" | "STDEV" | "SUMIFS" | "AVERAGEIFS" | "MINIFS"
                     | "MAXIFS" | "INDEX" => first(0, 1),
-                    "SUMIF" | "AVERAGEIF" => first(if args.len() > 2 { 2 } else { 0 }, args.len()),
+                    "SUMIF" | "AVERAGEIF" => match args.as_slice() {
+                        [Expr::Ref(r), _, Expr::Ref(target)] => {
+                            self.range_format(target.rect().sized_like(r.rect()))
+                        }
+                        _ => first(0, 1),
+                    },
                     "SUMPRODUCT" if args.iter().any(|a| self.format_of(a) == Currency) => Currency,
                     "IF" => first(1, 3),
                     "CHOOSE" | "IFS" => first(1, 2),

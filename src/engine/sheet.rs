@@ -780,7 +780,7 @@ impl Formula {
     fn new(input: &str) -> Self {
         let expr = parse::parse(&input[1..]).unwrap_or_else(Expr::Err);
         let mut reads = Vec::new();
-        expr.each_ref(&mut |r| reads.push(r.rect()));
+        expr.collect_reads(&mut reads);
         Self { expr, reads }
     }
 }

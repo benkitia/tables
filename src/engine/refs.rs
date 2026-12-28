@@ -53,6 +53,17 @@ impl Rect {
         self.max.row - self.min.row + 1
     }
 
+    /// The rectangle starting here with the given shape, as in SUMIF's sum range.
+    pub fn sized_like(self, shape: Rect) -> Self {
+        Self {
+            min: self.min,
+            max: Pos::new(
+                self.min.col + shape.cols() - 1,
+                self.min.row + shape.rows() - 1,
+            ),
+        }
+    }
+
     pub fn contains(&self, p: Pos) -> bool {
         (self.min.col..=self.max.col).contains(&p.col)
             && (self.min.row..=self.max.row).contains(&p.row)
