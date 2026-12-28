@@ -577,14 +577,13 @@ fn lines(app: &mut App, a: Lines, delete: bool, tx: &mut Tx) -> Reply {
     };
     let max = if cols { MAX_COLS } else { MAX_ROWS };
     let count = a.count.unwrap_or(1).min(max);
-    let in_use = app.docs[i].sheet.used();
-    let in_use = if cols { in_use.0 } else { in_use.1 };
-    if !delete && in_use + count > max {
-        return Err("That would push cells off the end of the table.".into());
-    }
     let count = i64::from(count) * if delete { -1 } else { 1 };
     let id = app.docs[i].id.clone();
-    app.change_at(i, tx, |s| s.splice(Splice { cols, at, count }));
+    let mut fits = false;
+    app.change_at(i, tx, |s| fits = s.splice(Splice { cols, at, count }));
+    if !fits {
+        return Err("That would push cells off the end of the table.".into());
+    }
     report(app, &id, None)
 }
 
@@ -609,9 +608,12 @@ fn sort(app: &mut App, a: Sort, tx: &mut Tx) -> Reply {
         None => sheet.sort_region(Pos::new(col, u32::from(sheet.header))),
     };
     let region = region.ok_or("There aren’t two filled rows there to sort.")?;
-    let values = with_results(app, i, |_, calc| calc.values().clone());
+    let mut sorted = sheet.clone();
+    with_results(app, i, |_, calc| {
+        sorted.sort(region, col, a.descending, calc.values());
+    });
     let id = app.docs[i].id.clone();
-    app.change_at(i, tx, |s| s.sort(region, col, a.descending, &values));
+    app.change_at(i, tx, |s| *s = sorted);
     let mut out = report(app, &id, None)?;
     out["sorted"] = json!(region.to_string());
     Ok(out)

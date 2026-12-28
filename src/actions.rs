@@ -190,12 +190,12 @@ impl App {
             "text" => self.format(Format::Text, tx),
             "more-decimals" => self.decimals(1, tx),
             "fewer-decimals" => self.decimals(-1, tx),
-            "row-above" => self.change(tx, |s| s.splice(rows(r.min.row, h))),
-            "row-below" => self.change(tx, |s| s.splice(rows(r.max.row + 1, h))),
-            "col-left" => self.change(tx, |s| s.splice(cols(r.min.col, w))),
-            "col-right" => self.change(tx, |s| s.splice(cols(r.max.col + 1, w))),
+            "row-above" => self.splice(rows(r.min.row, h), tx),
+            "row-below" => self.splice(rows(r.max.row + 1, h), tx),
+            "col-left" => self.splice(cols(r.min.col, w), tx),
+            "col-right" => self.splice(cols(r.max.col + 1, w), tx),
             "delete-rows" => {
-                self.change(tx, |s| s.splice(rows(r.min.row, -h)));
+                self.splice(rows(r.min.row, -h), tx);
                 let active = self.sel().active;
                 self.select(
                     Pos::new(active.col, r.min.row),
@@ -203,7 +203,7 @@ impl App {
                 );
             }
             "delete-cols" => {
-                self.change(tx, |s| s.splice(cols(r.min.col, -w)));
+                self.splice(cols(r.min.col, -w), tx);
                 let active = self.sel().active;
                 self.select(
                     Pos::new(r.min.col, active.row),
@@ -237,6 +237,17 @@ impl App {
             },
         }
         true
+    }
+
+    fn splice(&mut self, edit: Splice, tx: &mut Tx) {
+        let mut fits = false;
+        self.change(tx, |s| fits = s.splice(edit));
+        if !fits {
+            tx.announce(
+                "The insertion won’t fit in the table.",
+                rune::LiveRegion::Assertive,
+            );
+        }
     }
 
     /// The active cell's style, which the toolbar shows.
@@ -301,8 +312,9 @@ impl App {
             self.sheet().sort_region(Pos::new(col, sel.active.row))
         };
         if let Some(region) = region {
-            let values = self.calc.values().clone();
-            self.change(tx, |s| s.sort(region, col, descending, &values));
+            let mut sorted = self.sheet().clone();
+            sorted.sort(region, col, descending, self.calc.values());
+            self.change(tx, |s| *s = sorted);
         }
     }
 
@@ -345,6 +357,17 @@ impl App {
                         > 0
                 })
                 .collect();
+            if row >= crate::engine::refs::MAX_ROWS
+                || cols
+                    .iter()
+                    .any(|&c| !self.sheet().input(Pos::new(c, row)).is_empty())
+            {
+                tx.announce(
+                    "Leave space below the selection for totals.",
+                    rune::LiveRegion::Assertive,
+                );
+                return;
+            }
             self.change(tx, |s| {
                 for col in &cols {
                     let above = Rect::new(Pos::new(*col, r.min.row), Pos::new(*col, r.max.row));
