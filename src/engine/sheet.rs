@@ -199,7 +199,7 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cell {
     pub input: Rc<str>,
     pub style: Style,
@@ -267,6 +267,24 @@ impl Sheet {
 
     pub fn cells(&self) -> &BTreeMap<Pos, Cell> {
         &self.cells
+    }
+
+    /// A visual edit retains each nonempty input and its number format.
+    /// Compare input identity so swapping two identical RAND formulas
+    /// still recalculates them, including when undoing that sort.
+    pub fn same_inputs(&self, other: &Self) -> bool {
+        if Rc::ptr_eq(&self.cells, &other.cells) {
+            return true;
+        }
+        let filled = |(_, cell): &(_, &Cell)| !cell.input.is_empty();
+        let mut prior = other.cells.iter().filter(filled);
+        self.cells.iter().filter(filled).all(|(p, cell)| {
+            prior.next().is_some_and(|(q, old)| {
+                p == q
+                    && Rc::ptr_eq(&cell.input, &old.input)
+                    && cell.style.format == old.style.format
+            })
+        }) && prior.next().is_none()
     }
 
     pub fn cell(&self, p: Pos) -> Option<&Cell> {
@@ -803,10 +821,9 @@ impl Formula {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Mark {
-    Open,
-    Done,
+struct Pending {
+    formula: Rc<Formula>,
+    open: bool,
 }
 
 impl Calc {
@@ -832,7 +849,7 @@ impl Calc {
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 | 1,
         );
-        let mut formulas: BTreeMap<Pos, Rc<Formula>> = BTreeMap::new();
+        let mut formulas = BTreeMap::new();
         let mut parsed = HashMap::with_capacity(self.parsed.len());
         self.values.clear();
         for (p, cell) in sheet.cells() {
@@ -843,7 +860,13 @@ impl Calc {
                         .cloned()
                         .unwrap_or_else(|| Rc::new(Formula::new(&cell.input)))
                 });
-                formulas.insert(*p, f.clone());
+                formulas.insert(
+                    *p,
+                    Pending {
+                        formula: f.clone(),
+                        open: false,
+                    },
+                );
             } else if !cell.input.is_empty() {
                 let value = if cell.style.format == Format::Text {
                     Value::text(cell.input.clone())
@@ -862,40 +885,38 @@ impl Calc {
         self.parsed = parsed;
 
         let used = sheet.used();
-        let mut marks: HashMap<Pos, Mark> = HashMap::with_capacity(formulas.len());
-        let mut stack: Vec<Pos> = Vec::new();
-        for &root in formulas.keys() {
+        // Remove completed formulas so overlapping ranges only revisit
+        // unfinished dependencies. Open ancestors stay visible for cycle checks.
+        let mut stack = Vec::new();
+        while let Some((&root, _)) = formulas.first_key_value() {
             stack.push(root);
             while let Some(&p) = stack.last() {
-                match marks.get(&p) {
-                    Some(Mark::Done) => {
+                let Some(entry) = formulas.get_mut(&p) else {
+                    stack.pop();
+                    continue;
+                };
+                if !entry.open {
+                    entry.open = true;
+                    let depth = stack.len();
+                    let mut circular = false;
+                    'reads: for r in &formulas[&p].formula.reads {
+                        for (&q, dependency) in reads_in(&formulas, *r, used) {
+                            if dependency.open {
+                                circular = true;
+                                break 'reads;
+                            }
+                            stack.push(q);
+                        }
+                    }
+                    if circular {
+                        stack.truncate(depth);
+                        self.finish(p, Value::Err(ErrorKind::Circular), Format::Auto, sheet);
+                        formulas.remove(&p);
                         stack.pop();
                         continue;
                     }
-                    Some(Mark::Open) => {}
-                    None => {
-                        marks.insert(p, Mark::Open);
-                        let depth = stack.len();
-                        let mut circular = false;
-                        for r in &formulas[&p].reads {
-                            for q in reads_in(&formulas, *r, used) {
-                                match marks.get(&q) {
-                                    Some(Mark::Open) => circular = true,
-                                    Some(Mark::Done) => {}
-                                    None => stack.push(q),
-                                }
-                            }
-                        }
-                        if circular {
-                            stack.truncate(depth);
-                            self.finish(p, Value::Err(ErrorKind::Circular), Format::Auto, sheet);
-                            marks.insert(p, Mark::Done);
-                            stack.pop();
-                            continue;
-                        }
-                        if stack.len() > depth {
-                            continue;
-                        }
+                    if stack.len() > depth {
+                        continue;
                     }
                 }
                 let env = Env {
@@ -905,14 +926,14 @@ impl Calc {
                     now,
                     seed: &self.seed,
                 };
-                let expr = &formulas[&p].expr;
+                let pending = formulas.remove(&p).unwrap();
+                let expr = &pending.formula.expr;
                 let value = match env.eval(expr) {
                     Value::Empty => Value::Num(0.0),
                     v => v,
                 };
                 let format = env.format_of(expr);
                 self.finish(p, value, format, sheet);
-                marks.insert(p, Mark::Done);
                 stack.pop();
             }
         }
@@ -962,16 +983,13 @@ impl Calc {
 
 /// The formulas inside a rect.
 fn reads_in(
-    formulas: &BTreeMap<Pos, Rc<Formula>>,
+    formulas: &BTreeMap<Pos, Pending>,
     r: Rect,
     used: (u32, u32),
-) -> impl Iterator<Item = Pos> {
+) -> impl Iterator<Item = (&Pos, &Pending)> {
     let last = r.max.col.min(used.0.max(1) - 1);
-    (r.min.col..=last).flat_map(move |c| {
-        formulas
-            .range(Pos::new(c, r.min.row)..=Pos::new(c, r.max.row))
-            .map(|(p, _)| *p)
-    })
+    (r.min.col..=last)
+        .flat_map(move |c| formulas.range(Pos::new(c, r.min.row)..=Pos::new(c, r.max.row)))
 }
 
 /// Totals of a selection.

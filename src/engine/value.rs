@@ -139,6 +139,10 @@ impl Value {
                     a.total_cmp(b)
                 }
             }
+            (Self::Text(a), Self::Text(b)) if a.is_ascii() && b.is_ascii() => {
+                let lower = |c: u8| c.to_ascii_lowercase();
+                a.bytes().map(lower).cmp(b.bytes().map(lower))
+            }
             (Self::Text(a), Self::Text(b)) => a.to_lowercase().cmp(&b.to_lowercase()),
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             (Self::Empty, Self::Empty) => Ordering::Equal,
