@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Rune's build script comes with the pinned source Cargo already fetched.
-rune=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "rune") | .manifest_path')
+rune=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "rune") | .manifest_path')
 "$(dirname "$rune")/../../scripts/web-build.sh" tables --out dist/web
 sed -i.bak 's|<title>Rune</title>|<title>Tables</title>|' dist/web/index.html
 rm dist/web/index.html.bak

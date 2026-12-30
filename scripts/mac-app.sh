@@ -6,13 +6,24 @@ cd "$(dirname "$0")/.."
 cargo build --release --locked
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
-app=dist/Tables.app
-rm -rf "$app"
+mkdir -p dist
+work=$(mktemp -d "$PWD/dist/.tables-build.XXXXXX")
+cleanup_build() {
+  if [ -e "$work/previous.app" ] && [ ! -e dist/Tables.app ]; then
+    if ! mv "$work/previous.app" dist/Tables.app; then
+      echo "The previous build is at $work/previous.app" >&2
+      return
+    fi
+  fi
+  rm -rf "$work"
+}
+trap cleanup_build EXIT
+app="$work/Tables.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/tables "$app/Contents/MacOS/Tables"
 strip "$app/Contents/MacOS/Tables"
 
-set=$(mktemp -d)/icon.iconset
+set="$work/icon.iconset"
 mkdir "$set"
 for size in 16 32 128 256 512; do
   sips -z $size $size assets/icon.png --out "$set/icon_${size}x$size.png" >/dev/null
@@ -21,8 +32,9 @@ done
 iconutil -c icns "$set" -o "$app/Contents/Resources/icon.icns"
 
 # The light and dark icon that macOS 26 and later show. Older versions use icon.icns.
-icon=$(mktemp -d)
-xcrun actool assets/Tables.icon --compile "$icon" --app-icon Tables --platform macosx \
+icon="$work/icon"
+mkdir "$icon"
+xcrun actool "$PWD/assets/Tables.icon" --compile "$icon" --app-icon Tables --platform macosx \
   --minimum-deployment-target 13.0 --output-partial-info-plist "$icon/info.plist" >&2
 cp "$icon/Assets.car" "$app/Contents/Resources/Assets.car"
 
@@ -64,4 +76,12 @@ if [ -n "${SIGN_IDENTITY:-}" ]; then
 else
   codesign --force --sign - "$app"
 fi
-du -sh "$app"
+# Keep the last successful build until its replacement is signed.
+# Hold the directory lock through cleanup so another build cannot race a rollback.
+exec 9<dist
+lockf 9
+if [ -e dist/Tables.app ]; then
+  mv dist/Tables.app "$work/previous.app"
+fi
+mv "$app" dist/Tables.app
+du -sh dist/Tables.app

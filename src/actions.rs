@@ -650,7 +650,7 @@ impl App {
         let csv = self.csv();
         tx.save_file(options, move |_: &mut Self, picked, tx| {
             if let Ok(Some(path)) = picked
-                && let Err(e) = std::fs::write(&path, csv)
+                && let Err(e) = crate::files::replace(&path, &csv, 0o666)
             {
                 tx.announce(format!("Couldn’t export: {e}"), rune::LiveRegion::Assertive);
             }

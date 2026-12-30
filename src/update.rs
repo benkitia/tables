@@ -147,15 +147,19 @@ fn parts(version: &str) -> Option<[u32; 3]> {
 fn replace(version: &str) -> Result<(), String> {
     let bundle = bundle().ok_or("Tables isn’t running from an app.")?;
     connect::check_installed(&bundle.to_string_lossy())?;
-    // Beside the app, so that the swap is only a rename.
-    let work = bundle.with_file_name(".Tables-update");
-    fs::remove_dir_all(&work).ok();
+    // Beside the app so the swap is a rename. A previous attempt's directory
+    // may still contain the only copy of the old app.
+    let work = bundle.with_file_name(format!(
+        ".Tables-update-{}-{}",
+        std::process::id(),
+        crate::app::now_ms()
+    ));
     fs::create_dir(&work).map_err(
         |_| "Your account can’t change the folder Tables is in. Download the new version instead.",
     )?;
-    let done = fetch(version, &work).and_then(|new| swap(&new, &bundle, &work.join("old.app")));
-    // Should the old app be stuck in there, it's the only copy.
-    if bundle.exists() {
+    let old = work.join("old.app");
+    let done = fetch(version, &work).and_then(|new| swap(&new, &bundle, &old));
+    if done.is_ok() || matches!(old.try_exists(), Ok(false)) {
         fs::remove_dir_all(&work).ok();
     }
     done
@@ -187,9 +191,17 @@ fn fetch(version: &str, work: &Path) -> Result<PathBuf, String> {
 fn swap(new: &Path, bundle: &Path, old: &Path) -> Result<(), String> {
     let failed = |e| format!("Couldn’t replace the old version: {e}");
     fs::rename(bundle, old).map_err(failed)?;
-    fs::rename(new, bundle)
-        .inspect_err(|_| drop(fs::rename(old, bundle)))
-        .map_err(failed)
+    if let Err(e) = fs::rename(new, bundle) {
+        if fs::rename(old, bundle).is_err() {
+            return Err(format!(
+                "{} The previous app is at {}.",
+                failed(e),
+                old.display()
+            ));
+        }
+        return Err(failed(e));
+    }
+    Ok(())
 }
 
 /// What a command printed, or what it said was wrong.
