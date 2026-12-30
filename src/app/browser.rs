@@ -8,6 +8,7 @@ use rune::AppHandle;
 use wasm_bindgen::prelude::*;
 
 use super::{App, Sheet, Tx, now_ms, store};
+use crate::store::version;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -15,6 +16,8 @@ pub(super) struct State {
     pub(super) pending_delete: Option<String>,
     pub(super) writing: bool,
     pub(super) queued: Vec<Write>,
+    pub(super) replay: bool,
+    pub(super) backups: Vec<String>,
 }
 
 pub(super) enum Write {
@@ -34,6 +37,19 @@ extern "C" {
     fn held(ticket: u32) -> bool;
     fn release(ticket: u32);
     pub(super) fn warn(message: &str);
+    fn checkpoint(payload: &str) -> Option<String>;
+    pub(super) fn drafts() -> Vec<String>;
+    #[wasm_bindgen(catch)]
+    fn draft(key: &str) -> Result<Option<String>, JsValue>;
+    fn forget(keys: Vec<String>);
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Draft {
+    id: String,
+    prior: Option<u64>,
+    published: bool,
+    saved: store::Saved,
 }
 
 pub fn start(handle: AppHandle<App>) {
@@ -52,6 +68,124 @@ fn request() {
 }
 
 impl App {
+    pub(crate) fn pagehide(&mut self, tx: &mut Tx) {
+        self.settle(tx);
+        if self.unsaved.is_empty() {
+            return;
+        }
+        let live = self.browser.indexes.0.as_deref().unwrap_or_default();
+        let pending: Vec<_> = self
+            .docs
+            .iter()
+            .filter(|d| self.unsaved.contains(&d.id))
+            .map(|d| Draft {
+                id: d.id.clone(),
+                prior: d.persisted.get(),
+                // A payload can be durable before its first index write.
+                published: live.split_whitespace().any(|id| id == d.id),
+                saved: store::Saved::of(d),
+            })
+            .collect();
+        let record = (&self.browser.backups, pending);
+        if let Some(key) = checkpoint(&serde_json::to_string(&record).unwrap()) {
+            self.browser.backups.push(key);
+        }
+    }
+
+    pub(super) fn finish_drafts(&mut self) {
+        if !self.browser.backups.is_empty() {
+            forget(std::mem::take(&mut self.browser.backups));
+        }
+    }
+
+    /// Recover under the lock. A stale draft must not undo a later deletion
+    /// or replace edits another tab made while this one was closing.
+    fn recover_drafts(&mut self) -> bool {
+        if !self.browser.replay {
+            return true;
+        }
+        // Two reloads may have started together. The first can finish recovery
+        // while the second waits for the lock, even without changing any ids.
+        let opening = self.open == 0 && self.unsaved.is_empty() && !self.pending_input();
+        if opening && let Some(docs) = store::load(&self.prefs).filter(|d| !d.is_empty()) {
+            self.docs = docs;
+        }
+        // A failed replay can be edited and closed again. The new record
+        // supersedes this tab's prior records regardless of storage key order.
+        let mut replaced = HashSet::new();
+        let mut records = Vec::new();
+        // A second close may have superseded an entry while we waited.
+        for key in drafts() {
+            let Ok(raw) = draft(&key) else { return false };
+            if let Some((older, entries)) =
+                raw.and_then(|s| serde_json::from_str::<(Vec<String>, Vec<Draft>)>(&s).ok())
+            {
+                replaced.extend(older);
+                records.push((key, entries));
+            }
+        }
+        self.browser.replay = false;
+        for (key, entries) in records.into_iter().rev() {
+            self.browser.backups.push(key.clone());
+            if replaced.contains(&key) {
+                continue;
+            }
+            for Draft {
+                mut id,
+                mut prior,
+                published,
+                saved,
+            } in entries
+            {
+                let current = self.prefs.get::<String>(&store::key(&id));
+                let mut at = self.docs.iter().position(|d| d.id == id);
+                let payload = saved.json();
+                let already_saved = current.as_ref() == Some(&payload);
+                if at.is_some_and(|i| {
+                    already_saved
+                        || (self.unsaved.contains(&id)
+                            && store::Saved::of(&self.docs[i]).json() == payload)
+                }) {
+                    continue;
+                }
+                if (!already_saved && current.as_deref().map(version) != prior)
+                    || (published && at.is_none())
+                    || self.deleted.iter().any(|d| d.doc.id == id)
+                    || self.unsaved.contains(&id)
+                    || (at == Some(self.open) && self.pending_input())
+                {
+                    // Replaying after a failed cleanup must find the same copy.
+                    id = format!("recovered-{}-{}", version(&key), version(&id));
+                    if self.docs.iter().any(|d| d.id == id)
+                        || self.deleted.iter().any(|d| d.doc.id == id)
+                    {
+                        continue;
+                    }
+                    at = None;
+                    prior = None;
+                    self.notice = Some("Another tab changed this table. Your edits are in a copy.");
+                }
+                self.unsaved.push(id.clone());
+                let doc = store::Doc::new(id, saved.title.clone(), saved.modified, saved.sheet());
+                doc.persisted.set(prior);
+                if let Some(i) = at {
+                    self.docs[i] = doc;
+                    if !opening && i == self.open {
+                        self.show(i);
+                    }
+                } else {
+                    self.docs.push(doc);
+                }
+            }
+        }
+        self.browser.backups.sort_by_key(|k| !replaced.contains(k));
+        if opening {
+            self.docs.sort_by_key(|d| std::cmp::Reverse(d.modified));
+            self.show(0);
+        }
+        true
+    }
+
     pub(super) fn queue(&mut self, write: Write) {
         let pending = &mut self.browser.queued;
         if pending.is_empty() {
@@ -75,10 +209,24 @@ impl App {
             return;
         }
         self.browser.writing = true;
+        if self.opening {
+            self.browser.replay = true;
+        }
         // Two tabs can both have started offline with the same temporary id.
         // Use the same collision handling as for two ordinary new tables.
         self.opening = false;
         self.reconcile(&mut pending);
+        if !self.recover_drafts() {
+            self.browser.writing = false;
+            self.save_failed = true;
+            return;
+        }
+        if self.browser.indexes.0.is_none() {
+            self.unsaved = self.docs.iter().map(|d| d.id.clone()).collect();
+        }
+        if self.unsaved.is_empty() {
+            self.finish_drafts();
+        }
         for write in pending {
             match write {
                 Write::Save => self.save(),
@@ -110,7 +258,6 @@ impl App {
         let current = store::indexes(&self.prefs);
         if current.0.is_none() && self.browser.indexes.0.is_none() {
             // A different tab might have finished the first launch while we waited.
-            self.unsaved = self.docs.iter().map(|d| d.id.clone()).collect();
             return;
         }
         if current == self.browser.indexes
@@ -163,6 +310,17 @@ impl App {
             let local = dirty.is_some() || (i == self.open && editing);
             let existing = known.contains(id);
             if existing && live.contains(id) {
+                continue;
+            }
+            if !existing
+                && local
+                && live.contains(id)
+                && self
+                    .prefs
+                    .get::<String>(&store::key(id))
+                    .is_some_and(|raw| raw == store::Saved::of(&self.docs[i]).json())
+            {
+                // Another tab completed the very same interrupted save.
                 continue;
             }
             if !existing

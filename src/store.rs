@@ -41,6 +41,10 @@ pub struct PreviewRow {
 pub struct Doc {
     pub id: String,
     pub title: String,
+    /// The payload this tab actually loaded or saved. Refreshing the shared
+    /// preferences for an unrelated table does not change this version.
+    #[cfg(target_arch = "wasm32")]
+    pub persisted: std::cell::Cell<Option<u64>>,
     pub preview: std::cell::RefCell<Option<Preview>>,
     /// Milliseconds since 1970, UTC.
     pub modified: i64,
@@ -72,6 +76,8 @@ impl Doc {
         Self {
             id,
             title,
+            #[cfg(target_arch = "wasm32")]
+            persisted: Default::default(),
             preview: Default::default(),
             modified,
             sheet,
@@ -161,7 +167,7 @@ impl Saved {
 
 const IDS: &str = "tables";
 
-fn key(id: &str) -> String {
+pub(crate) fn key(id: &str) -> String {
     format!("table.{id}")
 }
 
@@ -175,10 +181,22 @@ pub fn refresh(prefs: &mut Prefs) -> bool {
     prefs.remove(&key("")).is_ok()
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn version(raw: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(raw.as_bytes());
+    hash.finish()
+}
+
 pub fn read_doc(prefs: &Prefs, id: &str) -> Option<Doc> {
-    let saved = Saved::parse(&prefs.get::<String>(&key(id))?)?;
+    let raw = prefs.get::<String>(&key(id))?;
+    let saved = Saved::parse(&raw)?;
     let (title, modified) = (saved.title.clone(), saved.modified);
-    Some(Doc::new(id.into(), title, modified, saved.sheet()))
+    let doc = Doc::new(id.into(), title, modified, saved.sheet());
+    #[cfg(target_arch = "wasm32")]
+    doc.persisted.set(Some(version(&raw)));
+    Some(doc)
 }
 
 pub fn load(prefs: &Prefs) -> Option<Vec<Doc>> {
@@ -196,7 +214,13 @@ pub fn indexes(prefs: &Prefs) -> (Option<String>, String) {
 }
 
 pub fn save(prefs: &mut Prefs, doc: &Doc) -> bool {
-    prefs.set(&key(&doc.id), &Saved::of(doc).json()).is_ok()
+    let raw = Saved::of(doc).json();
+    let saved = prefs.set(&key(&doc.id), &raw).is_ok();
+    #[cfg(target_arch = "wasm32")]
+    if saved {
+        doc.persisted.set(Some(version(&raw)));
+    }
+    saved
 }
 
 /// Every table as written, by id.
