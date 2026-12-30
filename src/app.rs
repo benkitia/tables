@@ -14,6 +14,9 @@ use crate::samples;
 use crate::store::{self, Deleted, Doc, Selection};
 use crate::swipe::Swipe;
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod browser;
+
 pub const APP_ID: &str = "app.tables";
 /// Seconds of quiet after an edit before it's written.
 const SAVE_AFTER: f64 = 0.4;
@@ -103,6 +106,8 @@ pub struct App {
     unsaved: Vec<String>,
     /// A deletion must reach the recovery list before it leaves the live list.
     trash_pending: bool,
+    #[cfg(target_arch = "wasm32")]
+    browser: browser::State,
     pub save_failed: bool,
     /// Storage was unavailable at launch. Do not seed or replace a library.
     pub(crate) opening: bool,
@@ -172,6 +177,11 @@ impl App {
             scroll: Rc::default(),
             viewport: [0.0, 0.0, 900.0, 700.0],
             band: Band::default(),
+            #[cfg(target_arch = "wasm32")]
+            browser: browser::State {
+                indexes: store::indexes(&prefs),
+                ..Default::default()
+            },
             prefs,
             #[cfg(not(target_arch = "wasm32"))]
             link: Default::default(),
@@ -187,9 +197,18 @@ impl App {
             save_failed: opening,
             opening,
         };
+        #[cfg(target_arch = "wasm32")]
+        if !opening && app.browser.indexes.1 != store::deleted_list(&app.deleted) {
+            app.queue(browser::Write::Prune);
+        }
         if fresh {
-            app.unsaved = app.docs.iter().map(|d| d.id.clone()).collect();
-            app.save();
+            #[cfg(target_arch = "wasm32")]
+            app.queue(browser::Write::Save);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                app.unsaved = app.docs.iter().map(|d| d.id.clone()).collect();
+                app.save();
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         app.load_link();
@@ -337,15 +356,7 @@ impl App {
             self.save();
         }
         #[cfg(target_arch = "wasm32")]
-        tx.set_confirm_leave(
-            self.save_failed
-                || !self.unsaved.is_empty()
-                || self.is_renaming()
-                || self
-                    .editing
-                    .as_ref()
-                    .is_some_and(|e| self.input.text != self.sheet().input(e.pos)),
-        );
+        tx.set_confirm_leave(self.save_failed || !self.unsaved.is_empty() || self.pending_input());
         if self.save_failed && self.save_at.is_none() {
             self.save_at = Some(clock + RETRY_AFTER);
         }
@@ -360,12 +371,18 @@ impl App {
             return;
         }
         self.save_at = None;
+        #[cfg(target_arch = "wasm32")]
+        if !self.browser.writing {
+            self.queue(browser::Write::Save);
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if self.opening {
             if !store::ready(&mut self.prefs) {
                 return;
             }
             self.opening = false;
-            self.deleted = store::load_deleted(&mut self.prefs, now_ms());
+            self.deleted = store::read_deleted(&mut self.prefs, now_ms(), true);
             let mut saved = store::load(&self.prefs).unwrap_or_default();
             #[cfg(not(target_arch = "wasm32"))]
             if !self.pending_imports.is_empty() {
@@ -390,7 +407,6 @@ impl App {
                 self.unsaved = self.docs.iter().map(|d| d.id.clone()).collect();
                 self.docs.extend(saved);
             }
-            #[cfg(not(target_arch = "wasm32"))]
             self.load_link();
         }
         if self.trash_pending {
@@ -444,7 +460,7 @@ impl App {
         }
         self.save();
         #[cfg(target_arch = "wasm32")]
-        tx.set_confirm_leave(self.save_failed);
+        tx.set_confirm_leave(self.save_failed || !self.unsaved.is_empty());
     }
 
     pub fn select_doc(&mut self, id: &str, tx: &mut Tx) {
@@ -488,9 +504,14 @@ impl App {
     /// Puts a new table at the top of the list, leaving the open one on screen.
     pub fn add_doc(&mut self, title: &str, sheet: Sheet) {
         let now = now_ms();
+        let id = self.next_id(now);
+        self.docs.insert(0, Doc::new(id, title.into(), now, sheet));
+        self.open += 1;
+    }
+
+    fn next_id(&self, mut next: i64) -> String {
         // Recently deleted tables still own their storage keys.
-        let mut next = now;
-        let id = loop {
+        loop {
             let id = if self.opening {
                 format!("offline-{next}")
             } else {
@@ -498,12 +519,10 @@ impl App {
             };
             if !self.docs.iter().any(|d| d.id == id) && !self.deleted.iter().any(|d| d.doc.id == id)
             {
-                break id;
+                return id;
             }
             next += 1;
-        };
-        self.docs.insert(0, Doc::new(id, title.into(), now, sheet));
-        self.open += 1;
+        }
     }
 
     pub fn duplicate_doc(&mut self, id: &str, tx: &mut Tx) {
@@ -514,9 +533,26 @@ impl App {
         }
     }
 
+    /// A browser lock may arrive after typing began in another table.
+    /// Save earlier edits without committing that draft or moving focus.
+    fn prepare_trash(&mut self, id: &str, tx: &mut Tx) -> bool {
+        if cfg!(target_arch = "wasm32") && self.doc().id != id && self.pending_input() {
+            self.save();
+            return true;
+        }
+        self.settle(tx);
+        false
+    }
+
     pub fn delete_doc(&mut self, id: &str, tx: &mut Tx) {
         self.swipe.close();
-        self.settle(tx);
+        #[cfg(target_arch = "wasm32")]
+        if !self.browser.writing {
+            self.queue(browser::Write::Delete(id.into()));
+            tx.instant();
+            return;
+        }
+        self.prepare_trash(id, tx);
         if self.save_failed {
             return;
         }
@@ -524,7 +560,7 @@ impl App {
             self.remove_doc(i, tx);
             self.undeletes.push(id.into());
             #[cfg(target_arch = "wasm32")]
-            tx.set_confirm_leave(self.save_failed);
+            tx.set_confirm_leave(self.save_failed || self.pending_input());
             #[cfg(not(target_arch = "wasm32"))]
             self.tables_saved();
         }
@@ -550,12 +586,22 @@ impl App {
         let doc = self.docs.remove(i);
         self.deleted.insert(0, Deleted { doc, at: now_ms() });
         self.save_trash();
-        if self.docs.is_empty() {
+        let replacement = self.docs.is_empty();
+        if replacement {
             self.add_doc("", Sheet::default());
             self.save_doc(0);
         }
         if !self.save_failed {
             self.save_failed = !store::save_ids(&mut self.prefs, &self.docs);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.save_failed {
+            // Keep the replacement until both its payload and index are durable.
+            if replacement && self.unsaved.is_empty() {
+                self.unsaved.push(self.docs[0].id.clone());
+            }
+            self.browser.pending_delete = Some(self.deleted[0].doc.id.clone());
+            self.trash_pending = true;
         }
         if was_open {
             self.show(i.min(self.docs.len() - 1));
@@ -567,12 +613,33 @@ impl App {
 
     /// Puts a deleted table back in the list where its date places it, and opens it.
     pub fn restore(&mut self, id: &str, tx: &mut Tx) {
+        self.change_deleted(id, tx, Self::restore_now);
+    }
+
+    fn change_deleted(&mut self, id: &str, tx: &mut Tx, action: fn(&mut Self, &str, &mut Tx)) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(d) = self.deleted.iter().find(|d| d.doc.id == id) {
+            self.swipe.close();
+            tx.instant();
+            self.queue(browser::Write::Trash(id.into(), d.at, action));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        action(self, id, tx);
+    }
+
+    fn restore_now(&mut self, id: &str, tx: &mut Tx) {
         let Some(k) = self.deleted.iter().position(|d| d.doc.id == id) else {
             return;
         };
         self.swipe.close();
-        self.settle(tx);
+        let keep_focus = self.prepare_trash(id, tx);
         if self.save_failed {
+            return;
+        }
+        // A later retry outside the lock must not make a purged id live.
+        #[cfg(target_arch = "wasm32")]
+        if !store::restore_id(&mut self.prefs, id) {
+            browser::warn("Couldn’t recover this table. It’s still in Recently Deleted.");
             return;
         }
         self.undeletes.retain(|u| u != id);
@@ -584,11 +651,18 @@ impl App {
             .position(|d| d.modified < doc.modified)
             .unwrap_or(self.docs.len());
         self.docs.insert(i, doc);
+        #[cfg(target_arch = "wasm32")]
+        self.save_trash();
+        #[cfg(not(target_arch = "wasm32"))]
         self.save_restore();
         #[cfg(not(target_arch = "wasm32"))]
         self.tables_saved();
         #[cfg(target_arch = "wasm32")]
-        tx.set_confirm_leave(self.save_failed);
+        tx.set_confirm_leave(self.save_failed || keep_focus);
+        if keep_focus {
+            self.open += usize::from(i <= self.open);
+            return;
+        }
         self.show(i);
         tx.scroll_to_instant(grid::SCROLLER, 0.0, 0.0);
         tx.blur();
@@ -597,6 +671,7 @@ impl App {
 
     // Keep the on-disk recovery entry until the live list includes the
     // table. On restart load_deleted also ignores already-live ids.
+    #[cfg(not(target_arch = "wasm32"))]
     fn save_restore(&mut self) {
         if self.save_failed {
             return;
@@ -609,11 +684,19 @@ impl App {
 
     /// Deletes a deleted table for good.
     pub fn purge(&mut self, id: &str, tx: &mut Tx) {
-        self.settle(tx);
+        self.change_deleted(id, tx, Self::purge_now);
+    }
+
+    fn purge_now(&mut self, id: &str, tx: &mut Tx) {
+        self.prepare_trash(id, tx);
         if !self.deleted.iter().any(|d| d.doc.id == id) {
             return;
         }
-        if self.save_failed && !(self.trash_pending && store::already_deleted(&mut self.prefs, id))
+        // A web restore never leaves a pending live index. A verified old
+        // deletion can free quota even when an ordinary edit failed to save.
+        if self.save_failed
+            && !((self.trash_pending || cfg!(target_arch = "wasm32"))
+                && store::already_deleted(&mut self.prefs, id))
         {
             return;
         }
@@ -642,6 +725,14 @@ impl App {
     /// Whether the title field holds a name still being typed.
     pub fn is_renaming(&self) -> bool {
         self.title.text.trim() != self.doc().title
+    }
+
+    fn pending_input(&self) -> bool {
+        self.is_renaming()
+            || self
+                .editing
+                .as_ref()
+                .is_some_and(|e| self.input.text != self.sheet().input(e.pos))
     }
 
     /// Replaces a table with a version from elsewhere, or adds it.

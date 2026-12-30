@@ -152,6 +152,8 @@ fn menus() -> Vec<MenuItem<App>> {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
     let app = build(App::launch);
+    #[cfg(target_arch = "wasm32")]
+    app::browser::start(app.handle());
     #[cfg(not(target_arch = "wasm32"))]
     let app = {
         let handle = app.handle();
