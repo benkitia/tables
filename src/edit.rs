@@ -68,8 +68,12 @@ impl App {
     pub fn commit(&mut self, tx: &mut Tx) {
         let Some(e) = self.editing.take() else { return };
         let text = tidy(&self.input.text);
-        if text != self.sheet().input(e.pos) {
-            self.change(tx, |s| s.enter(e.pos, &text));
+        if text != self.sheet().input(e.pos)
+            && let Some(before) = self.doc_mut().sheet.edit_cell(e.pos, &text)
+        {
+            self.doc_mut().remember(before, None);
+            self.recalc();
+            self.touched_at(self.open, tx);
         }
         tx.blur();
         tx.instant();

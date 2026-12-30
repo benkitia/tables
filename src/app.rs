@@ -8,10 +8,10 @@ use rune::time::{SystemTime, UNIX_EPOCH};
 use rune::{LocalTime, PopupMenuRequest, TextEdit, Tx};
 
 use crate::edit::Editing;
-use crate::engine::{Calc, Cell, Pos, Rect, Sheet, date};
+use crate::engine::{Calc, Cell, Pos, Rect, Sheet, date, sheet::Snapshot};
 use crate::grid::{self, Band};
 use crate::samples;
-use crate::store::{self, Deleted, Doc, Revision, Selection};
+use crate::store::{self, Deleted, Doc, Selection};
 use crate::swipe::Swipe;
 
 pub const APP_ID: &str = "app.tables";
@@ -264,7 +264,7 @@ impl App {
         }
         let old = title.map(|t| std::mem::replace(&mut doc.title, t.into()));
         let recalc = i == self.open && !doc.sheet.same_inputs(&before);
-        doc.remember(before, old);
+        doc.remember(Snapshot::Whole(before), old);
         if recalc {
             self.recalc();
         }
@@ -310,16 +310,16 @@ impl App {
         } else {
             (&mut doc.undo, &mut doc.redo)
         };
-        let Some(Revision { sheet, sel, title }) = from.pop() else {
+        let Some(mut revision) = from.pop() else {
             return;
         };
-        let renamed = title.is_some();
-        let recalc = !doc.sheet.same_inputs(&sheet);
-        to.push(Revision {
-            sheet: std::mem::replace(&mut doc.sheet, sheet),
-            sel: std::mem::replace(&mut doc.sel, sel),
-            title: title.map(|t| std::mem::replace(&mut doc.title, t)),
-        });
+        let recalc = revision.snapshot.swap(&mut doc.sheet);
+        std::mem::swap(&mut doc.sel, &mut revision.sel);
+        let renamed = revision.title.is_some();
+        if let Some(title) = &mut revision.title {
+            std::mem::swap(&mut doc.title, title);
+        }
+        to.push(revision);
         if renamed {
             self.title = TextEdit::new(doc.title.clone());
         }
@@ -668,7 +668,7 @@ impl App {
         doc.modified = modified;
         let old = (doc.title != title).then(|| std::mem::replace(&mut doc.title, title));
         let before = std::mem::replace(&mut doc.sheet, sheet);
-        doc.remember(before, old);
+        doc.remember(Snapshot::Whole(before), old);
         self.save_doc(i);
         if i == self.open {
             self.recalc();

@@ -1,7 +1,7 @@
 //! A sheet's contents, and the edits people make to them.
 //!
-//! `Sheet` is cheap to clone: its cells sit behind an `Rc` that an edit copies on first write, so
-//! undo keeps whole sheets instead of inverse operations.
+//! Whole-sheet edits share their cells until the first write. Typing into a single cell
+//! only needs that cell and the old grid dimensions for undo.
 
 use std::cell::Cell as StdCell;
 use std::collections::{BTreeMap, HashMap};
@@ -238,6 +238,42 @@ pub struct Sheet {
     rows: u32,
 }
 
+pub enum Snapshot {
+    Whole(Sheet),
+    Entry {
+        at: Pos,
+        cell: Cell,
+        size: (u32, u32),
+        widths: Rc<BTreeMap<u32, f32>>,
+    },
+}
+
+impl Snapshot {
+    /// Exchanges the saved state with the current one, returning whether to recalculate.
+    pub fn swap(&mut self, sheet: &mut Sheet) -> bool {
+        match self {
+            Self::Whole(saved) => {
+                std::mem::swap(saved, sheet);
+                !sheet.same_inputs(saved)
+            }
+            Self::Entry {
+                at,
+                cell,
+                size,
+                widths,
+            } => {
+                let current = sheet.cell(*at).cloned().unwrap_or_default();
+                let extent = (sheet.cols, sheet.rows);
+                sheet.put(*at, std::mem::replace(cell, current));
+                (sheet.cols, sheet.rows) = std::mem::replace(size, extent);
+                // A resize can be in progress when the user presses Undo.
+                std::mem::swap(&mut sheet.widths, widths);
+                true
+            }
+        }
+    }
+}
+
 impl Default for Sheet {
     fn default() -> Self {
         Self {
@@ -366,24 +402,46 @@ impl Sheet {
 
     /// Enters text as if typed: `$5` and `10%` also set how the cell shows its number.
     pub fn enter(&mut self, p: Pos, input: &str) {
-        let mut cell = self.cells.get(&p).cloned().unwrap_or_default();
+        self.put(p, Self::typed(self.style(p), input));
+    }
+
+    /// One keyboard edit can also grow the grid or change the cell's format.
+    pub fn edit_cell(&mut self, at: Pos, input: &str) -> Option<Snapshot> {
+        let cell = self.cell(at).cloned().unwrap_or_default();
+        let next = Self::typed(cell.style, input);
+        if cell == next {
+            return None;
+        }
+        let size = (self.cols, self.rows);
+        self.put(at, next);
+        Some(Snapshot::Entry {
+            at,
+            cell,
+            size,
+            widths: self.widths.clone(),
+        })
+    }
+
+    fn typed(mut style: Style, input: &str) -> Cell {
         let mut input = input.to_string();
-        if cell.style.format != Format::Text && !input.starts_with('=') {
+        if style.format != Format::Text && !input.starts_with('=') {
             let (value, format) = value::parse_literal(&input);
-            if cell.style.format == Format::Percent
+            if style.format == Format::Percent
                 && format == Format::Auto
                 && matches!(value, Value::Num(_))
             {
                 input.push('%');
             }
-            if cell.style.format == Format::Auto
-                || (format == Format::Date && cell.style.format != Format::Date)
+            if style.format == Format::Auto
+                || (format == Format::Date && style.format != Format::Date)
             {
-                cell.style.format = format;
+                style.format = format;
             }
         }
-        cell.input = input.into();
-        self.put(p, cell);
+        Cell {
+            input: input.into(),
+            style,
+        }
     }
 
     pub fn clear(&mut self, r: Rect) {
