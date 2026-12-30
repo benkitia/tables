@@ -920,6 +920,8 @@ impl Calc {
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 | 1,
         );
+        let used = sheet.used();
+        let mut lookups = super::lookup::Lookups::new(sheet.cells().len());
         let mut formulas = BTreeMap::new();
         let mut parsed = HashMap::with_capacity(self.parsed.len());
         self.values.clear();
@@ -931,6 +933,7 @@ impl Calc {
                         .cloned()
                         .unwrap_or_else(|| Rc::new(Formula::new(&cell.input)))
                 });
+                lookups.count(&f.expr, used);
                 formulas.insert(
                     *p,
                     Pending {
@@ -956,7 +959,7 @@ impl Calc {
         }
         self.parsed = parsed;
 
-        let used = sheet.used();
+        let lookups = std::cell::RefCell::new(lookups);
         let mut choices = std::cell::RefCell::new(Vec::new());
         // Remove completed formulas so overlapping ranges only revisit
         // unfinished dependencies. Open ancestors stay visible for cycle checks.
@@ -1008,6 +1011,7 @@ impl Calc {
                     now,
                     clock: StdCell::default(),
                     choices: &choices,
+                    lookups: &lookups,
                     seed: &self.seed,
                 };
                 let pending = formulas.remove(&p).unwrap();

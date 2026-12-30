@@ -94,6 +94,7 @@ pub struct Env<'a> {
     pub(super) clock: Cell<Clock>,
     /// Which argument each conditional returned in this cell.
     pub(super) choices: &'a RefCell<Vec<Option<usize>>>,
+    pub(super) lookups: &'a RefCell<super::lookup::Lookups>,
     pub seed: &'a Cell<u64>,
 }
 
@@ -128,11 +129,7 @@ impl Env<'_> {
 
     /// The rect cut to the part of the sheet in use.
     pub fn clip(&self, r: Rect) -> Option<Rect> {
-        let (cols, rows) = self.used;
-        (r.min.col < cols && r.min.row < rows).then(|| Rect {
-            min: r.min,
-            max: Pos::new(r.max.col.min(cols - 1), r.max.row.min(rows - 1)),
-        })
+        r.clip(self.used)
     }
 
     /// The non-empty cells in a rect, column by column.

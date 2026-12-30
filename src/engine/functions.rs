@@ -469,29 +469,44 @@ impl Args<'_, '_> {
     /// The index of a value along a one-dimensional range. `approx` finds the last value not
     /// greater than it, in ascending data.
     fn position(&self, want: &Value, r: Rect, approx: bool) -> Res<u32> {
-        let vertical = r.cols() == 1;
-        if !vertical && r.rows() != 1 {
+        if r.cols() != 1 && r.rows() != 1 {
             return Err(ErrorKind::NA);
         }
-        let index = |p: Pos| {
-            if vertical {
-                p.row - r.min.row
-            } else {
-                p.col - r.min.col
-            }
-        };
+        let r = self.env.clip(r).ok_or(ErrorKind::NA)?;
+        let index = |(p, _): (Pos, &Value)| p.row - r.min.row + (p.col - r.min.col);
         let kind = std::mem::discriminant(want);
         let mut cells = self
             .env
             .filled(r)
             .filter(|(_, v)| std::mem::discriminant(*v) == kind);
-        let found = if approx {
-            cells.take_while(|(_, v)| v.compare(want).is_le()).last()
-        } else {
-            let c = Criterion::equals(want);
-            cells.find(|(_, v)| c.matches(v))
+        if approx {
+            return cells
+                .take_while(|(_, v)| v.compare(want).is_le())
+                .last()
+                .map(index)
+                .ok_or(ErrorKind::NA);
+        }
+        let criterion = Criterion::equals(want);
+        if criterion.pattern.is_some() {
+            return cells
+                .find(|(_, v)| criterion.matches(v))
+                .map(index)
+                .ok_or(ErrorKind::NA);
+        }
+        let mut scan = || {
+            cells
+                .find(|(_, v)| v.compare(want).is_eq())
+                .map(index)
+                .ok_or(ErrorKind::NA)
         };
-        found.map(|(p, _)| index(p)).ok_or(ErrorKind::NA)
+        if super::lookup::eligible(r, want) {
+            self.env
+                .lookups
+                .borrow_mut()
+                .position(self.env, r, want, scan)
+        } else {
+            scan()
+        }
     }
 }
 
