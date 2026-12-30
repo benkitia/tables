@@ -11,7 +11,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{LazyLock, mpsc};
 use std::time::{Duration, Instant};
 
 use rune::AppHandle;
@@ -34,8 +34,11 @@ const ANSWER: Duration = Duration::from_secs(30);
 const LAUNCH: Duration = Duration::from_secs(15);
 
 /// Beside the saved tables, where only this person can reach it.
-fn socket() -> Option<PathBuf> {
-    Some(Prefs::open(APP_ID).path()?.with_file_name("agent.sock"))
+fn socket() -> Option<&'static Path> {
+    // Opening Prefs reads every table. The path stays fixed for this process.
+    static PATH: LazyLock<Option<PathBuf>> =
+        LazyLock::new(|| Some(Prefs::open(APP_ID).path()?.with_file_name("agent.sock")));
+    PATH.as_deref()
 }
 
 /// Takes agents' calls while the app runs. Without a socket the app works as usual.
@@ -49,13 +52,13 @@ pub fn listen(app: AppHandle<App>) {
 
 fn accept(app: &AppHandle<App>) -> io::Result<()> {
     let path = socket().ok_or(io::ErrorKind::NotFound)?;
-    if UnixStream::connect(&path).is_ok() {
+    if UnixStream::connect(path).is_ok() {
         return Err(io::ErrorKind::AddrInUse.into());
     }
     // One left by a run that has ended.
-    std::fs::remove_file(&path).ok();
-    let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    std::fs::remove_file(path).ok();
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
     for stream in listener.incoming().flatten() {
         // An agent that hangs up early has nothing left to be told.
         answer(app, stream).ok();
@@ -66,16 +69,22 @@ fn accept(app: &AppHandle<App>) -> io::Result<()> {
 /// One connection carries one call: a line in, a line out.
 fn answer(app: &AppHandle<App>, mut stream: UnixStream) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line)?;
     let (name, args): (String, Value) = serde_json::from_str(&line)?;
     let (send, reply) = mpsc::channel();
+    let deadline = Instant::now() + ANSWER;
     app.update(move |app, tx| {
+        // A modal dialog can keep this callback queued past the caller's timeout.
+        if Instant::now() >= deadline {
+            return;
+        }
         send.send(agent::call(app, &name, args, tx)).ok();
     });
     let reply = reply
-        .recv_timeout(ANSWER)
-        .unwrap_or_else(|_| Err("Tables is busy, perhaps with a dialog open.".into()));
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| Err("Tables timed out. Check for changes before retrying.".into()));
     writeln!(stream, "{}", json!(reply))
 }
 
@@ -105,6 +114,7 @@ fn failure(id: Value, code: i32, message: &str) -> Value {
 
 /// The reply to one message, or `None` for a notification.
 fn respond(request: &Value) -> Option<Value> {
+    static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(agent::tools);
     let id = request.get("id")?.clone();
     let params = &request["params"];
     let asked = params["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str();
@@ -136,13 +146,13 @@ fn respond(request: &Value) -> Option<Value> {
         }
         "ping" => json!({}),
         "tools/list" => json!({
-            "tools": agent::tools(),
+            "tools": &*TOOLS,
             "ttlMs": 300_000,
             "cacheScope": "public",
         }),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
-            if !agent::tools().iter().any(|t| t["name"] == name) {
+            if !TOOLS.iter().any(|t| t["name"] == name) {
                 return Some(failure(id, -32602, &format!("Unknown tool: {name}")));
             }
             let args = match &params["arguments"] {
@@ -168,10 +178,11 @@ fn respond(request: &Value) -> Option<Value> {
 fn forward(name: &str, args: &Value) -> Result<Value, String> {
     let lost = |e: io::Error| format!("Couldn’t reach Tables: {e}");
     let path = socket().ok_or("There is no folder to keep tables in.")?;
-    let mut stream = match UnixStream::connect(&path) {
+    let mut stream = match UnixStream::connect(path) {
         Ok(stream) => stream,
-        Err(_) => launch(&path).map_err(lost)?,
+        Err(_) => launch(path).map_err(lost)?,
     };
+    stream.set_write_timeout(Some(ANSWER)).map_err(lost)?;
     stream
         .set_read_timeout(Some(ANSWER + Duration::from_secs(5)))
         .map_err(lost)?;
