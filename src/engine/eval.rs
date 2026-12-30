@@ -1,6 +1,6 @@
 //! Evaluates one formula against already computed cells, and works out how its result reads.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use super::functions;
@@ -13,6 +13,16 @@ use super::value::{ErrorKind, Format, Value};
 pub struct Computed {
     pub value: Value,
     pub format: Format,
+    pub(super) clock: Clock,
+}
+
+/// The fastest clock actually read in producing a value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Clock {
+    #[default]
+    None,
+    Day,
+    Second,
 }
 
 pub type Values = BTreeMap<Pos, Computed>;
@@ -81,6 +91,9 @@ pub struct Env<'a> {
     pub at: Pos,
     /// The local date and time as a serial.
     pub now: f64,
+    pub(super) clock: Cell<Clock>,
+    /// Which argument each conditional returned in this cell.
+    pub(super) choices: &'a RefCell<Vec<Option<usize>>>,
     pub seed: &'a Cell<u64>,
 }
 
@@ -96,10 +109,21 @@ pub enum Arg {
 pub type Res<T> = Result<T, ErrorKind>;
 
 impl Env<'_> {
+    pub(super) fn observe(&self, clock: Clock) {
+        if clock > self.clock.get() {
+            self.clock.set(clock);
+        }
+    }
+
+    pub(super) fn read<'a>(&self, cell: &'a Computed) -> &'a Value {
+        self.observe(cell.clock);
+        &cell.value
+    }
+
     pub fn get(&self, p: Pos) -> Value {
         self.values
             .get(&p)
-            .map_or(Value::Empty, |c| c.value.clone())
+            .map_or(Value::Empty, |c| self.read(c).clone())
     }
 
     /// The rect cut to the part of the sheet in use.
@@ -113,12 +137,17 @@ impl Env<'_> {
 
     /// The non-empty cells in a rect, column by column.
     pub fn filled(&self, r: Rect) -> impl Iterator<Item = (Pos, &Value)> {
+        self.cells(r).map(|(p, v)| (p, self.read(v)))
+    }
+
+    /// Conditional aggregates inspect positions before deciding which values to read.
+    pub(super) fn cells(&self, r: Rect) -> impl Iterator<Item = (Pos, &Computed)> {
         self.clip(r).into_iter().flat_map(move |r| {
             (r.min.col..=r.max.col).flat_map(move |c| {
                 self.values
                     .range(Pos::new(c, r.min.row)..=Pos::new(c, r.max.row))
                     .filter(|(_, v)| v.value != Value::Empty)
-                    .map(|(p, v)| (*p, &v.value))
+                    .map(|(p, v)| (*p, v))
             })
         })
     }
@@ -156,7 +185,7 @@ impl Env<'_> {
             Expr::Plus(a) => self.eval(a),
             Expr::Percent(a) => Value::num(self.eval(a).as_num()? / 100.0),
             Expr::Binary(op, a, b) => self.binary(*op, &self.eval(a), &self.eval(b))?,
-            Expr::Call(name, args) => functions::call(self, name, args)?,
+            Expr::Call(name, args, slot) => functions::call(self, name, args, *slot)?,
         })
     }
 
@@ -215,7 +244,11 @@ impl Env<'_> {
                     _ => Auto,
                 }
             }
-            Expr::Call(name, args) => {
+            Expr::Call(name, args, slot) => {
+                // The condition can be volatile. Never evaluate it a second time.
+                if let Some(&Some(i)) = self.choices.borrow().get(*slot) {
+                    return self.format_of(&args[i]);
+                }
                 let first = |from: usize, to: usize| {
                     args.iter()
                         .take(to)
@@ -224,22 +257,18 @@ impl Env<'_> {
                         .find(|f| *f != Auto)
                         .unwrap_or(Auto)
                 };
-                match name.as_str() {
-                    "SUM" | "AVERAGE" | "MIN" | "MAX" | "MEDIAN" | "MODE" | "IFERROR" | "IFNA" => {
-                        first(0, args.len())
-                    }
+                match name.as_ref() {
+                    "SUM" | "AVERAGE" | "MIN" | "MAX" | "MEDIAN" | "MODE" => first(0, args.len()),
                     "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "CEILING" | "FLOOR" | "INT" | "TRUNC"
                     | "ABS" | "LARGE" | "SMALL" | "STDEV" | "SUMIFS" | "AVERAGEIFS" | "MINIFS"
                     | "MAXIFS" | "INDEX" => first(0, 1),
-                    "SUMIF" | "AVERAGEIF" => match args.as_slice() {
+                    "SUMIF" | "AVERAGEIF" => match args.as_ref() {
                         [Expr::Ref(r), _, Expr::Ref(target)] => {
                             self.range_format(target.rect().sized_like(r.rect()))
                         }
                         _ => first(0, 1),
                     },
                     "SUMPRODUCT" if args.iter().any(|a| self.format_of(a) == Currency) => Currency,
-                    "IF" => first(1, 3),
-                    "CHOOSE" | "IFS" => first(1, 2),
                     "XLOOKUP" => first(2, 3),
                     "VLOOKUP" => match (args.get(1), args.get(2)) {
                         (Some(Expr::Ref(r)), Some(Expr::Num(n)))
@@ -266,9 +295,9 @@ impl Env<'_> {
 
     /// The first format found near the top of a range, which is enough for a column of like values.
     fn range_format(&self, r: Rect) -> Format {
-        self.filled(r)
+        self.cells(r)
             .take(8)
-            .filter_map(|(p, _)| self.values.get(&p))
+            .map(|(_, cell)| cell)
             .filter(|c| matches!(c.value, Value::Num(_)))
             .map(|c| c.format)
             .find(|f| *f != Format::Auto)

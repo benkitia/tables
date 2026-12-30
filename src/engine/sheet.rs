@@ -10,7 +10,7 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use super::date;
-use super::eval::{Computed, Env, Values};
+use super::eval::{Clock, Computed, Env, Values};
 use super::parse::{self, Expr};
 use super::refs::{MAX_COLS, MAX_ROWS, Pos, Rect, Splice};
 use super::tailwind::{HUES, STEPS};
@@ -805,6 +805,7 @@ pub struct Calc {
     values: Values,
     parsed: HashMap<Rc<str>, Rc<Formula>>,
     seed: StdCell<u64>,
+    now: f64,
 }
 
 struct Formula {
@@ -827,6 +828,17 @@ struct Pending {
 }
 
 impl Calc {
+    /// Local seconds for which this result's clock inputs stay current.
+    pub fn clock_range(&self, p: Pos) -> Option<std::ops::Range<i64>> {
+        let step = match self.values.get(&p)?.clock {
+            Clock::None => return None,
+            Clock::Day => 86_400,
+            Clock::Second => 1,
+        };
+        let start = (self.now * 86_400_000.0).round() as i64 / 1_000 / step * step;
+        Some(start..start + step)
+    }
+
     pub fn values(&self) -> &Values {
         &self.values
     }
@@ -842,6 +854,7 @@ impl Calc {
     /// Formulas run after the ones they read, off an explicit stack: a column of ten thousand
     /// running totals is ten thousand deep, more than a browser's call stack holds.
     pub fn run(&mut self, sheet: &Sheet, now: f64) {
+        self.now = now;
         self.seed.set(
             self.seed
                 .get()
@@ -878,6 +891,7 @@ impl Calc {
                     Computed {
                         value,
                         format: cell.style.format,
+                        clock: Clock::None,
                     },
                 );
             }
@@ -885,6 +899,7 @@ impl Calc {
         self.parsed = parsed;
 
         let used = sheet.used();
+        let mut choices = std::cell::RefCell::new(Vec::new());
         // Remove completed formulas so overlapping ranges only revisit
         // unfinished dependencies. Open ancestors stay visible for cycle checks.
         let mut stack = Vec::new();
@@ -910,7 +925,13 @@ impl Calc {
                     }
                     if circular {
                         stack.truncate(depth);
-                        self.finish(p, Value::Err(ErrorKind::Circular), Format::Auto, sheet);
+                        self.finish(
+                            p,
+                            Value::Err(ErrorKind::Circular),
+                            Format::Auto,
+                            Clock::None,
+                            sheet,
+                        );
                         formulas.remove(&p);
                         stack.pop();
                         continue;
@@ -919,11 +940,16 @@ impl Calc {
                         continue;
                     }
                 }
+                // Identical formulas share their parse tree, but a skipped
+                // call must never inherit a choice from the preceding cell.
+                choices.get_mut().clear();
                 let env = Env {
                     values: &self.values,
                     used,
                     at: p,
                     now,
+                    clock: StdCell::default(),
+                    choices: &choices,
                     seed: &self.seed,
                 };
                 let pending = formulas.remove(&p).unwrap();
@@ -932,21 +958,30 @@ impl Calc {
                     Value::Empty => Value::Num(0.0),
                     v => v,
                 };
+                // Format inference also visits branches the formula did not evaluate.
+                let clock = env.clock.get();
                 let format = env.format_of(expr);
-                self.finish(p, value, format, sheet);
+                self.finish(p, value, format, clock, sheet);
                 stack.pop();
             }
         }
     }
 
-    fn finish(&mut self, p: Pos, value: Value, inferred: Format, sheet: &Sheet) {
+    fn finish(&mut self, p: Pos, value: Value, inferred: Format, clock: Clock, sheet: &Sheet) {
         let chosen = sheet.style(p).format;
         let format = if chosen == Format::Auto {
             inferred
         } else {
             chosen
         };
-        self.values.insert(p, Computed { value, format });
+        self.values.insert(
+            p,
+            Computed {
+                value,
+                format,
+                clock,
+            },
+        );
     }
 
     /// What a cell shows.

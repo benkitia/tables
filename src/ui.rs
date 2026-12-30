@@ -207,8 +207,9 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
     let today = today();
     let rows: Vec<El> = if app.showing_deleted {
         let now = now_ms();
+        let matches = app.search_filter();
         (app.deleted.iter())
-            .filter(|g| app.listed().any(|d| d.id == g.doc.id))
+            .filter(|g| matches(&g.doc))
             .map(|g| deleted_entry(app, t, &g.doc, store::KEEP_MS - (now - g.at)))
             .collect()
     } else {
@@ -667,45 +668,78 @@ fn swipeable(app: &App, d: &Doc, row_el: El) -> El {
 }
 
 /// The first words in a table, under its title in the list.
-fn preview(app: &App, d: &Doc, open: bool) -> String {
-    let words = grid_words(app, d, open);
-    if words.is_empty() {
-        "Empty table".into()
-    } else {
-        words.join(", ")
+pub(crate) fn preview(app: &App, d: &Doc, open: bool) -> String {
+    let now = std::cell::LazyCell::new(now_serial);
+    let current = |row: &store::PreviewRow| {
+        row.valid
+            .as_ref()
+            .is_none_or(|range| range.contains(&((*now * 86_400_000.0).round() as i64 / 1_000)))
+    };
+    let mut cache = d.preview.borrow_mut();
+    if let Some(preview) = cache.as_ref()
+        && (open || preview.rows[..preview.through].iter().all(current))
+    {
+        return preview.text.clone();
     }
-}
-
-/// What the first cells of column A show, formulas included.
-fn grid_words(app: &App, d: &Doc, open: bool) -> Vec<String> {
     let sheet = &d.sheet;
     let first = u32::from(sheet.header);
-    let cells: Vec<Pos> = (first..sheet.used().1.min(first + 8))
-        .map(|r| Pos::new(0, r))
-        .collect();
+    let cells = (first..first + 8).map(|r| Pos::new(0, r));
     // Only the open table has results; another needs its own only when formulas fill column A.
-    let own;
+    let mut own;
     let calc = if open {
         Some(&app.calc)
     } else if cells
-        .iter()
-        .any(|p| sheet.cell(*p).is_some_and(Cell::is_formula))
+        .clone()
+        .any(|p| sheet.cell(p).is_some_and(Cell::is_formula))
     {
-        own = {
-            let mut c = Calc::default();
-            c.run(sheet, now_serial());
-            c
-        };
+        own = Calc::default();
+        own.run(sheet, *now);
         Some(&own)
     } else {
         None
     };
-    cells
-        .into_iter()
-        .map(|p| calc.map_or_else(|| sheet.input(p).to_string(), |c| c.display(sheet, p)))
-        .filter(|s| !s.trim().is_empty())
-        .take(3)
-        .collect()
+    let preview = cache.get_or_insert_default();
+    let mut previous = std::mem::take(&mut preview.rows).into_iter();
+    let mut rows = Vec::new();
+    let mut words = 0;
+    let mut timed = false;
+    preview.text.clear();
+    preview.through = 0;
+    for p in cells {
+        // A clock-dependent word can disappear. Keep the grid's other
+        // candidates, including any random results that would take its place.
+        if words == 3 && !timed {
+            break;
+        }
+        let row = previous
+            .next()
+            .filter(current)
+            .unwrap_or_else(|| store::PreviewRow {
+                text: calc.map_or_else(|| sheet.input(p).to_string(), |c| c.display(sheet, p)),
+                valid: calc.and_then(|c| c.clock_range(p)),
+            });
+        if words < 3 {
+            preview.through += 1;
+            timed |= row.valid.is_some();
+        }
+        if words < 3 && !row.text.trim().is_empty() {
+            if words > 0 {
+                preview.text.push_str(", ");
+            }
+            preview.text.push_str(&row.text);
+            words += 1;
+        }
+        rows.push(row);
+    }
+    if words == 0 {
+        preview.text.push_str("Empty table");
+    }
+    if timed {
+        preview.rows = rows;
+    } else {
+        preview.through = 0;
+    }
+    preview.text.clone()
 }
 
 fn local_serial(ms: i64) -> f64 {

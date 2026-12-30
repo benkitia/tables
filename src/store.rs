@@ -23,9 +23,25 @@ pub struct Revision {
     pub title: Option<String>,
 }
 
+/// Static previews keep only their text. Timed ones can refresh a single word
+/// without rerolling an unrelated random result displayed in the grid.
+#[derive(Default)]
+pub struct Preview {
+    pub text: String,
+    /// Only rows through the third visible word can trigger a refresh.
+    pub through: usize,
+    pub rows: Vec<PreviewRow>,
+}
+
+pub struct PreviewRow {
+    pub text: String,
+    pub valid: Option<std::ops::Range<i64>>,
+}
+
 pub struct Doc {
     pub id: String,
     pub title: String,
+    pub preview: std::cell::RefCell<Option<Preview>>,
     /// Milliseconds since 1970, UTC.
     pub modified: i64,
     pub sheet: Sheet,
@@ -56,6 +72,7 @@ impl Doc {
         Self {
             id,
             title,
+            preview: Default::default(),
             modified,
             sheet,
             undo: Vec::new(),
