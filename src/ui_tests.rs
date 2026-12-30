@@ -761,6 +761,13 @@ mod agent {
         )
         .unwrap();
         assert_eq!(w.rt.state.sheet().width(1), 200.0);
+        w.cmd('z');
+        assert_eq!(w.rt.state.sheet().width(1), 104.0);
+        assert_eq!(w.rt.state.doc().title, "");
+        assert_eq!(w.rt.state.title.text, "");
+        w.cmd('y');
+        assert_eq!(w.rt.state.title.text, "Busy");
+        assert_eq!(w.rt.state.sheet().width(1), 200.0);
         w.agent(
             "write_cells",
             json!({"table": id, "start": "A1", "rows": [[3], [1], [2], ["=SUM(A1:A3)"]]}),

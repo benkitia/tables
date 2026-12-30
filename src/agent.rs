@@ -627,11 +627,10 @@ fn update(app: &mut App, a: Update, tx: &mut Tx) -> Reply {
         .iter()
         .map(|(name, w)| Ok((column(name)?, *w)))
         .collect::<Result<Vec<_>, String>>()?;
-    if let Some(title) = &a.title {
-        app.rename_at(i, title.trim(), tx)?;
+    if a.title.is_some() && i == app.open && app.is_renaming() {
+        return Err("The person is renaming this table. Try again shortly.".into());
     }
-    let i = find(app, &id)?;
-    app.change_at(i, tx, |s| {
+    app.update_at(i, a.title.as_deref().map(str::trim), tx, |s| {
         s.header = a.header.unwrap_or(s.header);
         for (col, w) in widths {
             s.set_width(col, w);

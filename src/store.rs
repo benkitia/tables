@@ -14,14 +14,23 @@ use crate::engine::{Cell, Pos, Sheet, Style};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::Synced;
 
+const UNDO_LIMIT: usize = 200;
+
+/// Only a change that renamed the table swaps its title on undo.
+pub struct Revision {
+    pub sheet: Sheet,
+    pub sel: Selection,
+    pub title: Option<String>,
+}
+
 pub struct Doc {
     pub id: String,
     pub title: String,
     /// Milliseconds since 1970, UTC.
     pub modified: i64,
     pub sheet: Sheet,
-    pub undo: Vec<(Sheet, Selection)>,
-    pub redo: Vec<(Sheet, Selection)>,
+    pub undo: Vec<Revision>,
+    pub redo: Vec<Revision>,
     pub sel: Selection,
 }
 
@@ -53,6 +62,20 @@ impl Doc {
             redo: Vec::new(),
             sel: Selection::cell(Pos::new(0, 0)),
         }
+    }
+
+    /// Keeps one undo step for an edit, including versions taken from the folder.
+    pub fn remember(&mut self, sheet: Sheet, title: Option<String>) {
+        self.undo.push(Revision {
+            sheet,
+            sel: self.sel,
+            title,
+        });
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.select(self.sel);
     }
 
     /// Selects as much of `sel` as is on the sheet.
