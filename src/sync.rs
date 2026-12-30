@@ -6,7 +6,7 @@
 //! here from an edit there. A table changed on both sides is kept twice.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, SystemTime};
@@ -44,7 +44,9 @@ enum Msg {
     /// Keep tables in this folder, or a new one inside it.
     Choose(PathBuf),
     /// Write what can be written now.
-    Flush(Sender<()>),
+    Flush(Sender<Synced>),
+    /// Changes the app accepted, and whether that was all of them.
+    Applied(Vec<(String, Option<u64>)>, bool),
 }
 
 #[derive(Clone)]
@@ -52,6 +54,8 @@ pub struct Snapshot {
     pub dir: PathBuf,
     synced: Synced,
     tables: BTreeMap<String, String>,
+    /// Computed on the worker, once per saved snapshot even when a change waits.
+    hashes: std::cell::OnceCell<Synced>,
 }
 
 /// What a round of comparing asks of the app.
@@ -77,15 +81,18 @@ enum To {
 }
 
 type Stamp = (Option<SystemTime>, u64);
+type FileEntry = (Stamp, Option<(u64, Saved)>);
 
 /// The worker's side: what it has seen in the folder.
 #[derive(Default)]
 pub struct Syncer {
     seen: BTreeMap<String, Stamp>,
     /// Files as last read, with the stamp they had. `None` for one that can't be read.
-    files: BTreeMap<String, (Stamp, Option<Saved>)>,
+    files: BTreeMap<String, FileEntry>,
     synced: Synced,
     trouble: Option<String>,
+    /// A flush left the app without the latest status.
+    pending_status: bool,
     /// There is more to do without waiting for a change.
     pub again: bool,
 }
@@ -97,6 +104,12 @@ impl Syncer {
             again: true,
             ..Self::default()
         }
+    }
+
+    /// On a timer tick only, an unchanged folder needs no parsing or hashing. A pending
+    /// comparison or a read error still needs another try, even with the same timestamps.
+    fn idle(&self, dir: &Path) -> bool {
+        !self.again && self.trouble.is_none() && scan(dir).is_ok_and(|found| found == self.seen)
     }
 
     /// Compares the folder with the app's tables, and writes what changed here. Returns what the
@@ -111,7 +124,12 @@ impl Syncer {
                 Vec::new()
             }
         };
-        let changed = !changes.is_empty() || before != (self.synced.clone(), self.trouble.clone());
+        let changed = self.pending_status
+            || !changes.is_empty()
+            || before.0 != self.synced
+            || before.1 != self.trouble;
+        self.pending_status = now && changed;
+        self.again |= self.pending_status;
         changed.then(|| Work {
             dir: snap.dir.clone(),
             synced: self.synced.clone(),
@@ -146,6 +164,12 @@ impl Syncer {
 
         let mut changes = Vec::new();
         let mut gone = Vec::new();
+        let hashes = snap.hashes.get_or_init(|| {
+            snap.tables
+                .iter()
+                .filter_map(|(id, json)| Some((id.clone(), hash(&Saved::parse(json)?))))
+                .collect()
+        });
         let ids: BTreeSet<&String> = (snap.tables.keys())
             .chain(self.files.keys())
             .chain(self.synced.keys())
@@ -153,15 +177,15 @@ impl Syncer {
         for id in ids.into_iter().cloned().collect::<Vec<_>>() {
             let there = match self.files.get(&id) {
                 Some((_, None)) => continue,
-                Some((_, Some(saved))) => Some(saved.clone()),
+                Some((_, Some(entry))) => Some(entry),
                 None => None,
             };
-            let had = snap.tables.get(&id).cloned();
-            let here = had.as_deref().and_then(Saved::parse);
-            if had.is_some() && here.is_none() {
+            let had = snap.tables.get(&id);
+            let a = hashes.get(&id).copied();
+            if had.is_some() && a.is_none() {
                 continue;
             }
-            let (a, b) = (here.as_ref().map(hash), there.as_ref().map(hash));
+            let b = there.map(|(h, _)| *h);
             let base = self.synced.get(&id).copied();
             if a == b {
                 match a {
@@ -173,7 +197,9 @@ impl Syncer {
             // Something changed on one side is newer than something deleted on the other.
             let ours = b == base || (b.is_none() && a != base);
             let theirs = a == base || (a.is_none() && b != base);
-            match (here, there) {
+            let had = had.cloned();
+            let there = there.map(|(_, saved)| saved.clone());
+            match (a, there) {
                 (Some(_), _) if ours => self.write(&snap.dir, &id, had.as_deref(), a)?,
                 (None, _) if ours => gone.push(id),
                 (_, Some(there)) if theirs => changes.push(Change {
@@ -195,7 +221,7 @@ impl Syncer {
         }
         // After the writes, so the folder is never empty in between.
         for id in gone {
-            if self.unchanged(&snap.dir, &id) {
+            if self.unchanged(&snap.dir, &id)? {
                 std::fs::remove_file(file(&snap.dir, &id))?;
                 self.seen.remove(&name(&id));
                 self.files.remove(&id);
@@ -226,12 +252,17 @@ impl Syncer {
                 continue;
             }
             let id = stem(name);
+            if stamp.0.is_none() || tidy_id(id) != id {
+                files.insert(id.to_string(), (*stamp, None));
+                continue;
+            }
             let kept = self.files.remove(id);
             let entry = kept
                 .filter(|(s, f)| s == stamp && f.is_some())
                 .unwrap_or_else(|| {
                     let text = std::fs::read_to_string(dir.join(name)).ok();
-                    (*stamp, text.as_deref().and_then(Saved::parse))
+                    let saved = text.as_deref().and_then(Saved::parse);
+                    (*stamp, saved.map(|s| (hash(&s), s)))
                 });
             files.insert(id.to_string(), entry);
         }
@@ -242,10 +273,10 @@ impl Syncer {
     /// of their own. Every Mac picks the same name, so they don't each make one.
     fn adopt_strays(&mut self, dir: &Path) -> io::Result<bool> {
         let mut any = false;
-        for name in self.seen.keys().filter(|n| !n.starts_with('.')) {
+        for (name, seen) in self.seen.iter().filter(|(n, _)| !n.starts_with('.')) {
             let was = stem(name);
-            let id = tidy_id(was);
-            if id == was || id.is_empty() {
+            let mut id = tidy_id(was);
+            if id == was || seen.0.is_none() {
                 continue;
             }
             let from = dir.join(name);
@@ -254,22 +285,32 @@ impl Syncer {
             else {
                 continue;
             };
-            let to = file(dir, &id);
-            if !to.exists() {
-                saved.title = copy_title(&saved.title);
-                write_whole(&to, saved.json().as_bytes())?;
+            if id.is_empty() {
+                id = format!("copy-{:x}", hash(&saved));
             }
-            std::fs::remove_file(&from)?;
+            saved.title = copy_title(&saved.title);
+            if publish_copy(dir, &id, saved.json().as_bytes()).is_err() {
+                // Leave the source pending without blocking the other tables.
+                continue;
+            }
+            if stamp(&from)? == *seen {
+                std::fs::remove_file(&from)?;
+            }
             any = true;
         }
         Ok(any)
     }
 
     /// Whether a file is still as it was when compared.
-    fn unchanged(&mut self, dir: &Path, id: &str) -> bool {
-        let same = stamp(&file(dir, id)).ok().as_ref() == self.seen.get(&name(id));
+    fn unchanged(&mut self, dir: &Path, id: &str) -> io::Result<bool> {
+        let current = match stamp(&file(dir, id)) {
+            Ok(stamp) => Some(stamp),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let same = current.as_ref() == self.seen.get(&name(id));
         self.again |= !same;
-        same
+        Ok(same)
     }
 
     fn write(
@@ -282,14 +323,15 @@ impl Syncer {
         let (Some(json), Some(hash)) = (json, hash) else {
             return Ok(());
         };
-        if !self.unchanged(dir, id) {
+        if !self.unchanged(dir, id)? {
             return Ok(());
         }
         let path = file(dir, id);
         write_whole(&path, json.as_bytes())?;
         let stamp = stamp(&path)?;
         self.seen.insert(name(id), stamp);
-        self.files.insert(id.into(), (stamp, Saved::parse(json)));
+        let saved = Saved::parse(json).map(|s| (hash, s));
+        self.files.insert(id.into(), (stamp, saved));
         self.synced.insert(id.into(), hash);
         Ok(())
     }
@@ -305,10 +347,55 @@ fn stem(name: &str) -> &str {
 
 /// Swaps in a finished file, so nothing ever sees half of one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let part = path.with_file_name(format!(".tables-{}.tmp", std::process::id()));
-    std::fs::write(&part, bytes)
+    let part = path.with_file_name(format!(".tables-{}-{}.tmp", std::process::id(), now_ms()));
+    let mut out = std::fs::File::create_new(&part)?;
+    out.write_all(bytes)
         .and_then(|()| std::fs::rename(&part, path))
         .inspect_err(|_| drop(std::fs::remove_file(&part)))
+}
+
+/// Different conflict names can tidy to the same id. Sync the contents once
+/// before publishing, and never replace an existing table.
+fn publish_copy(dir: &Path, id: &str, bytes: &[u8]) -> io::Result<()> {
+    let part = dir.join(format!(
+        ".tables-copy-{}-{}.tmp",
+        std::process::id(),
+        now_ms()
+    ));
+    let mut out = std::fs::File::create_new(&part)?;
+    let result = (|| {
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        drop(out);
+        let mut to = file(dir, id);
+        let mut suffix = 1;
+        loop {
+            match publish(&part, &to) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // A restart between publishing and removing the stray.
+                    if std::fs::read(&to)? == bytes {
+                        return std::fs::remove_file(&part);
+                    }
+                    suffix += 1;
+                    to = file(dir, &format!("{id}-{suffix}"));
+                }
+                result => return result,
+            }
+        }
+    })();
+    result.inspect_err(|_| drop(std::fs::remove_file(part)))
+}
+
+fn publish(part: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    match renamore::rename_exclusive(part, to) {
+        Err(e)
+            if e.kind() == io::ErrorKind::Unsupported
+                || e.raw_os_error() == Some(libc::ENOTSUP) => {}
+        result => return result,
+    }
+    std::fs::hard_link(part, to)?;
+    std::fs::remove_file(part)
 }
 
 fn file(dir: &Path, id: &str) -> PathBuf {
@@ -332,8 +419,9 @@ fn scan(dir: &Path) -> io::Result<BTreeMap<String, Stamp>> {
             Some(rest) => rest.ends_with(&format!(".{EXT}.icloud")),
             None => name.ends_with(&format!(".{EXT}")),
         };
-        if table && let Ok(stamp) = stamp(&entry.path()) {
-            found.insert(name, stamp);
+        if table {
+            // Keep the name on a metadata error so only this table waits for a retry.
+            found.insert(name, stamp(&entry.path()).unwrap_or_default());
         }
     }
     Ok(found)
@@ -475,9 +563,12 @@ pub fn start(app: AppHandle<App>) {
 fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
     let mut snap: Option<Snapshot> = None;
     let mut syncer = Syncer::default();
+    let mut waiting = false;
+    let mut changed = false;
     loop {
-        // Without a folder there is nothing to watch, and the thread sleeps.
-        let first = if snap.is_none() {
+        // While the UI is applying changes, still answer a quit-time flush.
+        // Blocking on a separate reply would make the two threads wait on each other.
+        let first = if snap.is_none() || waiting {
             inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             inbox.recv_timeout(if syncer.again { SETTLE } else { TICK })
@@ -485,7 +576,13 @@ fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
         let mut flushed = Vec::new();
         let mut next = match first {
             Ok(msg) => Some(msg),
-            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Timeout) => {
+                if snap.as_ref().is_some_and(|s| syncer.idle(&s.dir)) {
+                    continue;
+                }
+                changed = true;
+                None
+            }
             Err(RecvTimeoutError::Disconnected) => return,
         };
         while let Some(msg) = next {
@@ -497,6 +594,7 @@ fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
                         syncer = Syncer::new(synced.unwrap_or_default());
                     }
                     snap = new;
+                    changed = true;
                 }
                 Msg::Choose(picked) => {
                     let dir = settle_on(&picked);
@@ -506,28 +604,35 @@ fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
                     });
                 }
                 Msg::Flush(done) => flushed.push(done),
+                Msg::Applied(done, all) => {
+                    syncer.accepted(&done);
+                    syncer.again |= !all;
+                    waiting = false;
+                }
             }
             next = inbox.try_recv().ok();
         }
+        if flushed.is_empty() && (waiting || !changed) {
+            continue;
+        }
+        changed = false;
         let Some(current) = &snap else { continue };
         let work = syncer.round(current, !flushed.is_empty());
         if !flushed.is_empty() {
             // The app is quitting and waiting. What it has yet to take, it takes next time.
             for done in flushed {
-                done.send(()).ok();
+                done.send(syncer.synced.clone()).ok();
             }
             continue;
         }
         if let Some(work) = work {
-            let (send, reply) = channel();
-            app.update(move |app, tx| drop(send.send(app.absorb(work, tx))));
-            match reply.recv_timeout(Duration::from_secs(10)) {
-                Ok((done, all)) => {
-                    syncer.accepted(&done);
-                    syncer.again |= !all;
+            waiting = true;
+            app.update(move |app, tx| {
+                let (done, all) = app.absorb(work, tx);
+                if let Some(worker) = &app.link.worker {
+                    worker.send(Msg::Applied(done, all)).ok();
                 }
-                Err(_) => syncer.again = true,
-            }
+            });
         }
     }
 }
@@ -545,16 +650,28 @@ impl App {
             dir: self.link.dir.clone()?,
             synced: self.link.synced.clone(),
             tables: store::raw(&self.prefs),
+            hashes: Default::default(),
         })
     }
 
     /// Waits, briefly, for edits to reach the folder before quitting.
-    pub fn flush(&self) {
+    pub fn flush(&mut self) {
         if let (Some(worker), Some(_)) = (&self.link.worker, &self.link.dir) {
             let (done, wait) = channel();
-            if worker.send(Msg::Flush(done)).is_ok() {
-                wait.recv_timeout(FLUSH).ok();
+            if worker.send(Msg::Flush(done)).is_ok()
+                && let Ok(synced) = wait.recv_timeout(FLUSH)
+            {
+                // Remember outgoing deletions before quitting. Otherwise a
+                // restore on another Mac looks like the old, deleted table.
+                self.save_synced(synced);
             }
+        }
+    }
+
+    fn save_synced(&mut self, synced: Synced) {
+        if synced != self.link.synced {
+            self.link.synced = synced;
+            store::save_link(&mut self.prefs, self.link.dir.as_deref(), &self.link.synced);
         }
     }
 
@@ -591,11 +708,12 @@ impl App {
         }
         let mut done = Vec::new();
         let total = work.changes.len();
-        let saved = store::raw(&self.prefs);
+        let saved = (total > 0).then(|| store::raw(&self.prefs));
         for change in work.changes {
             let id = &change.id;
             let busy = self.doc().id == *id && (self.editing.is_some() || self.is_renaming());
-            let stale = self.is_unsaved(id) || saved.get(id) != change.had.as_ref();
+            let stale = self.is_unsaved(id)
+                || saved.as_ref().and_then(|s| s.get(id)) != change.had.as_ref();
             if stale || (busy && matches!(change.to, To::Remove)) {
                 continue;
             }
@@ -631,16 +749,20 @@ impl App {
             store::save_ids(&mut self.prefs, &self.docs);
             tx.instant();
         }
-        self.link.synced = work.synced;
+        let mut synced = work.synced;
         for (id, hash) in &done {
             match hash {
-                Some(h) => self.link.synced.insert(id.clone(), *h),
-                None => self.link.synced.remove(id),
+                Some(h) => synced.insert(id.clone(), *h),
+                None => synced.remove(id),
             };
         }
         self.link.trouble = work.trouble;
-        store::save_link(&mut self.prefs, self.link.dir.as_deref(), &self.link.synced);
-        self.tables_saved();
+        self.save_synced(synced);
+        // A deferred change retries on SETTLE. Sending the same snapshot here would
+        // immediately wake the worker again for as long as the person keeps typing.
+        if !done.is_empty() {
+            self.tables_saved();
+        }
         let all = done.len() == total;
         (done, all)
     }
@@ -817,12 +939,16 @@ mod tests {
         let shared = Shared::new("travel");
         let (mut a, mut b) = (Mac::joined(&shared), Mac::joined(&shared));
         assert_eq!((a.app.docs.len(), b.app.docs.len()), (4, 4));
+        assert!(b.syncer.idle(&shared.0));
 
         a.set("books", "from a");
         b.set("trip", "from b");
         a.app.new_doc("Fresh", Sheet::default(), &mut a.tx);
         let fresh = a.app.doc().id.clone();
         a.sync();
+        assert!(!b.syncer.idle(&shared.0));
+        b.round();
+        assert!(!b.syncer.idle(&shared.0), "still waiting to settle");
         b.sync();
         a.sync();
         assert_eq!((b.cell("books"), a.cell("trip")), ("from a", "from b"));
@@ -887,6 +1013,7 @@ mod tests {
         assert!(!shared.0.exists());
 
         std::fs::rename(&away, &shared.0).unwrap();
+        assert!(!a.syncer.idle(&shared.0), "retry after an error");
         a.sync();
         assert_eq!(a.app.link.trouble, None);
         assert_eq!(Mac::joined(&shared).cell("trip"), "offline");
@@ -948,6 +1075,33 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_names_never_discard_a_different_table() {
+        let shared = Shared::new("same-name");
+        let mut a = Mac::joined(&shared);
+        for (name, id) in [
+            ("trip-copy", "trip"),
+            ("trip copy", "books"),
+            ("trip (copy)", "budget"),
+        ] {
+            std::fs::copy(file(&shared.0, id), file(&shared.0, name)).unwrap();
+        }
+        a.sync();
+        // A restart after publishing the copy, before removing its source.
+        std::fs::copy(file(&shared.0, "books"), file(&shared.0, "trip copy")).unwrap();
+        a.restart();
+        a.sync();
+        let b = Mac::joined(&shared);
+        for mac in [&a, &b] {
+            assert_eq!(mac.doc("trip-copy").unwrap().title, "Lisbon in April");
+            for title in ["Reading List (copy)", "Monthly Budget (copy)"] {
+                assert_eq!(mac.app.docs.iter().filter(|d| d.title == title).count(), 1);
+            }
+            assert_eq!(mac.app.docs.len(), 7);
+        }
+        assert_eq!(shared.files().len(), 7);
+    }
+
+    #[test]
     fn a_change_waits_for_edits_not_yet_saved_and_never_closes_a_cell() {
         let shared = Shared::new("typing");
         let (mut a, mut b) = (Mac::joined(&shared), Mac::joined(&shared));
@@ -969,6 +1123,27 @@ mod tests {
         b.sync();
         a.sync();
         assert_eq!(a.cell(&open), "from a");
+    }
+
+    #[test]
+    fn a_deferred_deletion_does_not_wake_the_worker_immediately() {
+        let shared = Shared::new("defer");
+        let (mut a, mut b) = (Mac::joined(&shared), Mac::joined(&shared));
+        let open = b.app.doc().id.clone();
+        b.app
+            .begin_edit(crate::edit::Place::Cell, Some("mine"), &mut b.tx);
+        a.delete(&open);
+        a.sync();
+        let (send, inbox) = channel();
+        b.app.link.worker = Some(send);
+        b.round();
+        b.round();
+        assert!(inbox.try_recv().is_err());
+        assert!(b.doc(&open).is_some());
+        b.app.cancel_edit(&mut b.tx);
+        b.round();
+        assert!(b.doc(&open).is_none());
+        assert!(matches!(inbox.try_recv(), Ok(Msg::Saved(Some(_)))));
     }
 
     #[test]
