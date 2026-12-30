@@ -67,6 +67,7 @@ pub struct App {
     pub search: TextEdit,
     pub sidebar: bool,
     pub popover: Option<Popover>,
+    pub notice: Option<&'static str>,
     /// A context menu on platforms without native ones.
     pub menu: Option<PopupMenuRequest>,
     pub swipe: Swipe,
@@ -157,6 +158,7 @@ impl App {
             search: TextEdit::new(""),
             sidebar: true,
             popover: None,
+            notice: None,
             menu: None,
             swipe: Swipe::default(),
             deleted,
@@ -210,6 +212,7 @@ impl App {
 
     fn show(&mut self, i: usize) {
         self.open = i;
+        self.notice = None;
         self.title = TextEdit::new(self.doc().title.clone());
         self.editing = None;
         self.popover = None;

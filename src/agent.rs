@@ -17,8 +17,8 @@ use crate::engine::{
 
 /// The most cells one read returns.
 const READ_LIMIT: u32 = 5_000;
-/// The most cells one call may format beyond the ones in use, each of which it creates.
-const FORMAT_LIMIT: u64 = 20_000;
+/// The most previously empty positions one call may format.
+const FORMAT_LIMIT: usize = 20_000;
 /// The most formula results or errors one edit reports.
 const REPORT_LIMIT: usize = 100;
 
@@ -515,6 +515,23 @@ fn write(app: &mut App, a: Write, tx: &mut Tx) -> Reply {
     report(app, &id, wrote)
 }
 
+fn within_format_limit(sheet: &Sheet, rects: &[Rect]) -> bool {
+    // A sheet with just A1 and ZZ100000 filled still has millions of blanks
+    // inside its used rectangle. Count each new position only once.
+    let mut new = std::collections::HashSet::new();
+    for r in rects {
+        if (r.rows() * r.cols()) as usize > sheet.cells().len() + FORMAT_LIMIT {
+            return false;
+        }
+        for p in r.iter() {
+            if sheet.cell(p).is_none() && new.insert(p) && new.len() > FORMAT_LIMIT {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn format(app: &mut App, a: Restyle, tx: &mut Tx) -> Reply {
     let i = find(app, &a.table)?;
     let sheet = &app.docs[i].sheet;
@@ -523,18 +540,6 @@ fn format(app: &mut App, a: Restyle, tx: &mut Tx) -> Reply {
         .split(',')
         .map(|range| Ok(sheet.trim(rect(range.trim())?)))
         .collect::<Result<Vec<_>, String>>()?;
-    let u = used(sheet);
-    let new: u64 = rects
-        .iter()
-        .filter(|r| !u.is_some_and(|u| u.contains(r.max)))
-        .map(|r| u64::from(r.cols()) * u64::from(r.rows()))
-        .sum();
-    if new > FORMAT_LIMIT {
-        return Err(format!(
-            "{} is too many cells to format at once.",
-            a.range.trim()
-        ));
-    }
     let tailwind = |t: Option<Option<Tint>>| matches!(t, Some(Some(Tint::Tailwind { .. })));
     if tailwind(a.color) || tailwind(a.fill) {
         return Err(
@@ -546,21 +551,30 @@ fn format(app: &mut App, a: Restyle, tx: &mut Tx) -> Reply {
     if a.decimals.flatten().is_some_and(|d| d > 10) {
         return Err("decimals goes up to 10.".into());
     }
+    let apply = |st: &mut Style| {
+        st.bold = a.bold.unwrap_or(st.bold);
+        st.italic = a.italic.unwrap_or(st.italic);
+        st.align = a.align.unwrap_or(st.align);
+        st.color = a.color.unwrap_or(st.color);
+        st.fill = a.fill.unwrap_or(st.fill);
+        if let Some(format) = a.format {
+            st.format = format;
+            st.decimals = None;
+        }
+        st.decimals = a.decimals.unwrap_or(st.decimals);
+    };
+    let mut blank = Style::default();
+    apply(&mut blank);
+    if blank != Style::default() && !within_format_limit(sheet, &rects) {
+        return Err(format!(
+            "{} is too many cells to format at once.",
+            a.range.trim()
+        ));
+    }
     let id = app.docs[i].id.clone();
     app.change_at(i, tx, |s| {
         for &r in &rects {
-            s.restyle(r, |st| {
-                st.bold = a.bold.unwrap_or(st.bold);
-                st.italic = a.italic.unwrap_or(st.italic);
-                st.align = a.align.unwrap_or(st.align);
-                st.color = a.color.unwrap_or(st.color);
-                st.fill = a.fill.unwrap_or(st.fill);
-                if let Some(format) = a.format {
-                    st.format = format;
-                    st.decimals = None;
-                }
-                st.decimals = a.decimals.unwrap_or(st.decimals);
-            })
+            s.restyle(r, apply);
         }
     });
     report(app, &id, None)
