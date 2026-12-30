@@ -4,6 +4,7 @@ use rune::{Key, KeyEvent, PopupItem, PopupMenu, Tx};
 
 use crate::app::{App, Clip, Popover};
 use crate::edit::Place;
+use crate::engine::refs::{MAX_COLS, MAX_ROWS};
 use crate::engine::{
     Cell, Format, HAlign, Pos, Rect, Splice, Style, Tint, Value, col_name, delimited,
 };
@@ -401,9 +402,10 @@ impl App {
                 .collect()
         });
         let text = delimited::write(rows, '\t');
-        let cells = rect
-            .iter()
-            .map(|p| self.sheet().cell(p).cloned().unwrap_or_default())
+        let cells = self
+            .sheet()
+            .cells_in(rect)
+            .map(|(p, cell)| (p, cell.clone()))
             .collect();
         tx.copy(text.clone());
         self.clip = Some(Clip {
@@ -420,11 +422,9 @@ impl App {
         let at = self.sel().rect();
         // Line endings may come back changed from the system clipboard.
         let same = |a: &str, b: &str| {
-            a.replace("\r\n", "\n").trim_end_matches('\n') == b.trim_end_matches('\n')
+            a == b || a.replace("\r\n", "\n").trim_end_matches('\n') == b.trim_end_matches('\n')
         };
         let clip = self.clip.take().filter(|c| same(text, &c.text));
-        // A copy pastes again and again; a cut moves its cells once.
-        self.clip = clip.clone().filter(|c| !c.cut);
         let landed = if let Some(c) = clip {
             let (w, h) = (c.rect.cols(), c.rect.rows());
             // A copy repeats to fill a selection that is a multiple of its size.
@@ -435,56 +435,94 @@ impl App {
             } else {
                 Pos::new(at.min.col + w - 1, at.min.row + h - 1)
             };
+            if max.col >= MAX_COLS || max.row >= MAX_ROWS {
+                self.clip = Some(c);
+                tx.announce(
+                    "The paste won’t fit in the table.",
+                    rune::LiveRegion::Assertive,
+                );
+                return;
+            }
             let dst = Rect::new(at.min, max);
-            let (cells, cut, src) = (c.cells, c.cut && c.doc == self.doc().id, c.rect);
+            let cut = c.cut && c.doc == self.doc().id;
+            if cut
+                && !self
+                    .sheet()
+                    .cells_in(c.rect)
+                    .eq(c.cells.iter().map(|(p, v)| (*p, v)))
+            {
+                self.clip = Some(c);
+                tx.announce(
+                    "The cut cells have changed. Cut them again.",
+                    rune::LiveRegion::Assertive,
+                );
+                return;
+            }
             self.change(tx, |s| {
                 if cut {
-                    for p in src.iter() {
+                    for (p, _) in &c.cells {
+                        s.put(*p, Cell::default());
+                    }
+                }
+                // Holes clear their destinations, even when a cut overlaps its source.
+                if c.cells.len() < (w * h) as usize {
+                    for p in s.filled(dst) {
                         s.put(p, Cell::default());
                     }
                 }
-                for p in dst.iter() {
-                    let (dc, dr) = ((p.col - dst.min.col) % w, (p.row - dst.min.row) % h);
-                    let mut cell = cells[(dr * w + dc) as usize].clone();
-                    if cell.is_formula() && !cut {
-                        let (dcol, drow) = (
-                            i64::from(p.col) - i64::from(src.min.col + dc),
-                            i64::from(p.row) - i64::from(src.min.row + dr),
-                        );
-                        cell.input =
-                            crate::engine::parse::shift_input(&cell.input, dcol, drow).into();
+                for row in (dst.min.row..=dst.max.row).step_by(h as usize) {
+                    for col in (dst.min.col..=dst.max.col).step_by(w as usize) {
+                        let dc = i64::from(col) - i64::from(c.rect.min.col);
+                        let dr = i64::from(row) - i64::from(c.rect.min.row);
+                        for (p, cell) in &c.cells {
+                            let mut cell = cell.clone();
+                            if cell.is_formula() && !cut {
+                                cell.input =
+                                    crate::engine::parse::shift_input(&cell.input, dc, dr).into();
+                            }
+                            let to = Pos::new(
+                                col + p.col - c.rect.min.col,
+                                row + p.row - c.rect.min.row,
+                            );
+                            s.put(to, cell);
+                        }
                     }
-                    s.put(p, cell);
                 }
+                s.include(dst.max);
             });
+            // A copy pastes again and again. A cut moves its cells once.
+            if !c.cut {
+                self.clip = Some(c);
+            }
             dst
         } else {
-            let rows = delimited::read(text, '\t');
-            let w = rows.iter().map(Vec::len).max().unwrap_or(1) as u32;
-            // One copied value fills the whole selection.
-            let single = rows.len() == 1 && w == 1;
-            let dst = if single {
-                self.sheet().trim(at)
-            } else {
-                Rect::new(
-                    at.min,
-                    Pos::new(at.min.col + w - 1, at.min.row + rows.len() as u32 - 1),
-                )
+            let mut sheet = self.sheet().clone();
+            let mut first = String::new();
+            let Some(mut dst) = delimited::read(text, '\t', at.min, |p, input| {
+                if p == at.min {
+                    first.push_str(input);
+                }
+                if !input.is_empty() || sheet.cell(p).is_some() {
+                    sheet.enter(p, input);
+                }
+            }) else {
+                tx.announce(
+                    "The paste won’t fit in the table.",
+                    rune::LiveRegion::Assertive,
+                );
+                return;
             };
-            self.change(tx, |s| {
-                if single {
-                    dst.iter().for_each(|p| s.enter(p, &rows[0][0]));
-                    return;
+            // One copied value fills the whole selection.
+            if dst.is_single() && !at.is_single() {
+                dst = self.sheet().trim(at);
+                if first.is_empty() {
+                    sheet.clear(dst);
+                } else {
+                    dst.iter().skip(1).for_each(|p| sheet.enter(p, &first));
                 }
-                for (r, row) in rows.iter().enumerate() {
-                    for (c, input) in row.iter().enumerate() {
-                        s.enter(
-                            Pos::new(dst.min.col + c as u32, dst.min.row + r as u32),
-                            input,
-                        );
-                    }
-                }
-            });
+            }
+            sheet.include(dst.max);
+            self.change(tx, |s| *s = sheet);
             dst
         };
         self.select(landed.min, landed.max);
@@ -522,41 +560,65 @@ impl App {
     /// changed since.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_file(&mut self, path: &std::path::Path, tx: &mut Tx) {
-        let made = store::load_imports(&self.prefs).remove(&*path.to_string_lossy());
-        if let Some((id, hash)) = made
-            && self.docs.iter().any(|d| d.id == id)
-            && std::fs::read(path).is_ok_and(|bytes| fnv(&bytes) == hash)
-        {
-            self.search.clear();
-            self.showing_deleted = false;
-            self.select_doc(&id, tx);
-        } else {
-            self.import_file(path, tx);
-        }
+        self.read_table(path, true, tx);
     }
 
     /// Makes a new table from a CSV or tab-separated file.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn import_file(&mut self, path: &std::path::Path, tx: &mut Tx) {
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let sep = if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
-        {
-            ','
-        } else {
-            '\t'
-        };
-        let mut sheet = crate::engine::Sheet::default();
-        for (r, row) in delimited::read(&text, sep).iter().enumerate() {
-            for (c, input) in row.iter().enumerate().filter(|(_, i)| !i.is_empty()) {
-                sheet.enter(Pos::new(c as u32, r as u32), input);
+        self.read_table(path, false, tx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_table(&mut self, path: &std::path::Path, reopen: bool, tx: &mut Tx) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tx.announce(format!("Couldn’t import: {e}"), rune::LiveRegion::Assertive);
+                return;
             }
+        };
+        // Match and import the same snapshot, even if the file changes while Finder opens it.
+        let hash = fnv(&bytes);
+        let source = path.to_string_lossy();
+        let parse = || {
+            let text = std::str::from_utf8(&bytes).map_err(|_| "The file isn’t valid UTF-8.")?;
+            let sep = if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
+            {
+                ','
+            } else {
+                '\t'
+            };
+            let mut sheet = crate::engine::Sheet::default();
+            delimited::read(text, sep, Pos::new(0, 0), |p, input| {
+                if !input.is_empty() {
+                    sheet.enter(p, input);
+                }
+            })
+            .ok_or("The file won’t fit in a table.")?;
+            sheet.header = true;
+            Ok::<_, &'static str>(sheet)
+        };
+
+        if reopen
+            && let Some((id, previous)) = store::load_imports(&self.prefs).remove(source.as_ref())
+            && hash == previous
+            && self.docs.iter().any(|d| d.id == id)
+        {
+            self.search.clear();
+            self.showing_deleted = false;
+            self.select_doc(&id, tx);
+            return;
         }
-        sheet.header = true;
+        let sheet = match parse() {
+            Ok(sheet) => sheet,
+            Err(message) => {
+                tx.announce(message, rune::LiveRegion::Assertive);
+                return;
+            }
+        };
         let title = path
             .file_stem()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -568,8 +630,8 @@ impl App {
             .map(|d| d.id.as_str())
             .collect();
         imports.retain(|_, (id, _)| kept.contains(&id.as_str()));
-        let made = (self.doc().id.clone(), fnv(&bytes));
-        imports.insert(path.to_string_lossy().into_owned(), made);
+        let made = (self.doc().id.clone(), hash);
+        imports.insert(source.into_owned(), made);
         store::save_imports(&mut self.prefs, &imports);
     }
 

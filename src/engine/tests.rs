@@ -605,19 +605,27 @@ fn filling_continues_sequences() {
 
 #[test]
 fn delimited_text_round_trips() {
+    let read = |text: &str, sep| {
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        delimited::read(text, sep, pos("A1"), |p, input| {
+            if p.col == 0 {
+                rows.push(Vec::new());
+            }
+            rows[p.row as usize].push(input.to_string());
+        })
+        .unwrap();
+        rows
+    };
     let rows = vec![
         vec!["a".to_string(), "b,\"c\"".into()],
         vec!["line\nbreak".into(), String::new()],
     ];
-    assert_eq!(
-        delimited::read(&delimited::write(rows.clone(), ','), ','),
-        rows
-    );
-    assert_eq!(
-        delimited::read("1\t2\r\n3\t4\r\n", '\t'),
-        [["1", "2"], ["3", "4"]]
-    );
-    assert_eq!(delimited::read("5\" pipe\tx", '\t'), [["5\" pipe", "x"]]);
+    assert_eq!(read(&delimited::write(rows.clone(), ','), ','), rows);
+    assert_eq!(read("1\t2\r\n3\t4\r\n", '\t'), [["1", "2"], ["3", "4"]]);
+    assert_eq!(read("5\" pipe\tx", '\t'), [["5\" pipe", "x"]]);
+    assert!(delimited::read("a,b", ',', pos("ZZ1"), |_, _| {}).is_none());
+    assert!(delimited::read("a\nb", ',', pos("A100000"), |_, _| {}).is_none());
+    assert!(delimited::read("a\r\n", ',', pos("ZZ100000"), |_, _| {}).is_some());
 }
 
 #[test]

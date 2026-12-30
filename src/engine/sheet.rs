@@ -259,6 +259,12 @@ impl Sheet {
         self.rows
     }
 
+    /// Keep the full destination selectable even when a paste ends in blanks.
+    pub fn include(&mut self, p: Pos) {
+        self.cols = self.cols.max(p.col + 1).min(MAX_COLS);
+        self.rows = self.rows.max(p.row + 1).min(MAX_ROWS);
+    }
+
     pub fn cells(&self) -> &BTreeMap<Pos, Cell> {
         &self.cells
     }
@@ -372,15 +378,18 @@ impl Sheet {
         }
     }
 
+    /// Stored cells in a rectangle, including empty cells with a style.
+    pub fn cells_in(&self, r: Rect) -> impl Iterator<Item = (Pos, &Cell)> {
+        (r.min.col..=r.max.col).flat_map(move |c| {
+            self.cells
+                .range(Pos::new(c, r.min.row)..=Pos::new(c, r.max.row))
+                .map(|(p, cell)| (*p, cell))
+        })
+    }
+
     /// Positions in a rect that hold a cell.
     pub fn filled(&self, r: Rect) -> Vec<Pos> {
-        (r.min.col..=r.max.col)
-            .flat_map(|c| {
-                self.cells
-                    .range(Pos::new(c, r.min.row)..=Pos::new(c, r.max.row))
-                    .map(|(p, _)| *p)
-            })
-            .collect()
+        self.cells_in(r).map(|(p, _)| p).collect()
     }
 
     /// Changes the style of every cell in a rect. A rect running to the sheet's edge stops at the

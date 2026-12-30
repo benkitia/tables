@@ -1,5 +1,7 @@
 //! CSV files and the tab-separated text spreadsheets exchange through the clipboard.
 
+use super::refs::{MAX_COLS, MAX_ROWS, Pos, Rect};
+
 pub fn write(rows: impl IntoIterator<Item = Vec<String>>, sep: char) -> String {
     let mut out = String::new();
     for (i, row) in rows.into_iter().enumerate() {
@@ -22,9 +24,14 @@ pub fn write(rows: impl IntoIterator<Item = Vec<String>>, sep: char) -> String {
     out
 }
 
-/// Reads quoted fields, any line ending, and one trailing newline.
-pub fn read(text: &str, sep: char) -> Vec<Vec<String>> {
-    let mut rows = vec![vec![String::new()]];
+/// Streams fields into a temporary sheet. Discard it if the input doesn't fit.
+pub fn read(text: &str, sep: char, start: Pos, mut field: impl FnMut(Pos, &str)) -> Option<Rect> {
+    if start.col >= MAX_COLS || start.row >= MAX_ROWS {
+        return None;
+    }
+    let mut at = start;
+    let mut last_col = at.col;
+    let mut cell = String::new();
     let mut chars = text
         .strip_prefix('\u{feff}')
         .unwrap_or(text)
@@ -32,8 +39,6 @@ pub fn read(text: &str, sep: char) -> Vec<Vec<String>> {
         .peekable();
     let mut quoted = false;
     while let Some(c) = chars.next() {
-        let row = rows.last_mut().expect("starts with a row");
-        let cell = row.last_mut().expect("rows start with a cell");
         match c {
             '"' if quoted && chars.peek() == Some(&'"') => {
                 chars.next();
@@ -46,13 +51,29 @@ pub fn read(text: &str, sep: char) -> Vec<Vec<String>> {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                if chars.peek().is_some() {
-                    rows.push(vec![String::new()]);
+                if chars.peek().is_none() {
+                    break;
+                }
+                field(at, &cell);
+                cell.clear();
+                at.col = start.col;
+                at.row += 1;
+                if at.row == MAX_ROWS {
+                    return None;
                 }
             }
-            c if c == sep => row.push(String::new()),
+            c if c == sep => {
+                field(at, &cell);
+                cell.clear();
+                at.col += 1;
+                if at.col == MAX_COLS {
+                    return None;
+                }
+                last_col = last_col.max(at.col);
+            }
             c => cell.push(c),
         }
     }
-    rows
+    field(at, &cell);
+    Some(Rect::new(start, Pos::new(last_col, at.row)))
 }
