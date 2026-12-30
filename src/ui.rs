@@ -1003,6 +1003,7 @@ fn formula_bar(app: &App, t: &Theme, hair: f32) -> El {
             })
     };
     let error = match app.calc.values().get(&sel.active).map(|c| &c.value) {
+        _ if app.save_failed => Some("Couldn’t save edits. Retrying…"),
         Some(Value::Err(e)) if app.editing.is_none() => Some(e.explain()),
         _ => None,
     };

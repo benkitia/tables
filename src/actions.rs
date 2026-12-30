@@ -602,17 +602,35 @@ impl App {
             Ok::<_, &'static str>(sheet)
         };
 
+        // Normally a known file needs no parsing. During startup recovery, try the
+        // library after parsing, before choosing a table or reporting an import error.
+        let prepared = (reopen && self.opening).then(parse);
+        let settled = matches!(prepared, Some(Ok(_)));
+        if settled {
+            self.settle(tx);
+        } else if prepared.is_some() {
+            // An older import can still match even if a new import would be rejected.
+            self.save();
+        }
         if reopen
-            && let Some((id, previous)) = store::load_imports(&self.prefs).remove(source.as_ref())
+            && let Some((id, previous)) = self
+                .pending_imports
+                .get(source.as_ref())
+                .map(|(id, hash, _)| (id.clone(), *hash))
+                .or_else(|| store::load_imports(&self.prefs).remove(source.as_ref()))
             && hash == previous
             && self.docs.iter().any(|d| d.id == id)
         {
             self.search.clear();
             self.showing_deleted = false;
-            self.select_doc(&id, tx);
+            if settled {
+                self.show_selected_doc(&id, tx);
+            } else {
+                self.select_doc(&id, tx);
+            }
             return;
         }
-        let sheet = match parse() {
+        let sheet = match prepared.unwrap_or_else(parse) {
             Ok(sheet) => sheet,
             Err(message) => {
                 tx.announce(message, rune::LiveRegion::Assertive);
@@ -622,17 +640,12 @@ impl App {
         let title = path
             .file_stem()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        self.new_doc(&title, sheet, tx);
-
-        let mut imports = store::load_imports(&self.prefs);
-        let deleted = self.deleted.iter().map(|d| &d.doc);
-        let kept: Vec<&str> = (self.docs.iter().chain(deleted))
-            .map(|d| d.id.as_str())
-            .collect();
-        imports.retain(|_, (id, _)| kept.contains(&id.as_str()));
-        let made = (self.doc().id.clone(), hash);
-        imports.insert(source.into_owned(), made);
-        store::save_imports(&mut self.prefs, &imports);
+        if !settled {
+            self.settle(tx);
+        }
+        self.show_new_doc(&title, sheet, tx);
+        let made = (self.doc().id.clone(), hash, reopen);
+        self.pending_imports.insert(source.into_owned(), made);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

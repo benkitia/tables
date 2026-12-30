@@ -148,6 +148,12 @@ fn key(id: &str) -> String {
     format!("table.{id}")
 }
 
+/// An empty Prefs can mean a read error. Removing the unused empty-id key
+/// reloads under the store's lock and returns an error if it is unavailable.
+pub fn ready(prefs: &mut Prefs) -> bool {
+    prefs.contains(IDS) || prefs.remove(&key("")).is_ok()
+}
+
 pub fn load(prefs: &Prefs) -> Option<Vec<Doc>> {
     let ids: String = prefs.get(IDS)?;
     let docs = ids.split_whitespace().filter_map(|id| {
@@ -187,15 +193,22 @@ pub fn load_link(prefs: &Prefs) -> (Option<PathBuf>, Synced) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_link(prefs: &mut Prefs, dir: Option<&Path>, synced: &Synced) {
+pub fn save_link(prefs: &mut Prefs, dir: Option<&Path>, synced: &Synced) -> bool {
     let Some(dir) = dir else {
-        prefs.remove(FOLDER).ok();
-        prefs.remove(SYNCED).ok();
-        return;
+        return prefs.remove(FOLDER).is_ok() && prefs.remove(SYNCED).is_ok();
     };
     let synced = serde_json::to_string(synced).unwrap_or_default();
-    prefs.set(SYNCED, &synced).ok();
-    prefs.set(FOLDER, &dir.to_string_lossy().into_owned()).ok();
+    let dir = dir.to_string_lossy().into_owned();
+    // Saving the agreement also reloads the folder selected by any other writer.
+    prefs.set(SYNCED, &synced).is_ok()
+        && (prefs.get::<String>(FOLDER).as_ref() == Some(&dir) || prefs.set(FOLDER, &dir).is_ok())
+}
+
+fn ids(docs: &[Doc]) -> String {
+    docs.iter()
+        .map(|d| d.id.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -213,14 +226,27 @@ pub fn load_imports(prefs: &Prefs) -> Imports {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_imports(prefs: &mut Prefs, imports: &Imports) {
-    let imports = serde_json::to_string(imports).unwrap_or_default();
-    prefs.set(IMPORTS, &imports).ok();
+pub fn save_imports(prefs: &mut Prefs, imports: &Imports) -> bool {
+    serde_json::to_string(imports).is_ok_and(|data| prefs.set(IMPORTS, &data).is_ok())
 }
 
 pub fn save_ids(prefs: &mut Prefs, docs: &[Doc]) -> bool {
-    let ids: Vec<&str> = docs.iter().map(|d| d.id.as_str()).collect();
-    prefs.set(IDS, &ids.join(" ")).is_ok()
+    prefs.set(IDS, &ids(docs)).is_ok()
+}
+
+/// Only a successful table write refreshes the cached index. A retry with
+/// no table to write still has to commit the current list.
+pub fn save_edits(prefs: &mut Prefs, docs: &[Doc], edits: &[String]) -> bool {
+    if edits.is_empty() {
+        return save_ids(prefs, docs);
+    }
+    let saved = edits.iter().all(|id| {
+        docs.iter()
+            .find(|d| d.id == *id)
+            .is_some_and(|doc| save(prefs, doc))
+    });
+    let ids = ids(docs);
+    saved && (prefs.get::<String>(IDS).as_ref() == Some(&ids) || prefs.set(IDS, &ids).is_ok())
 }
 
 pub fn remove(prefs: &mut Prefs, id: &str) -> bool {
@@ -242,6 +268,9 @@ pub const KEEP_MS: i64 = 30 * 86_400_000;
 /// The deleted tables, newest first. Ones kept their full time are deleted for good.
 pub fn load_deleted(prefs: &mut Prefs, now: i64) -> Vec<Deleted> {
     let list: String = prefs.get(DELETED).unwrap_or_default();
+    if list.is_empty() {
+        return Vec::new();
+    }
     let live: String = prefs.get(IDS).unwrap_or_default();
     let mut kept = Vec::new();
     for item in list.split_whitespace() {
@@ -263,13 +292,20 @@ pub fn load_deleted(prefs: &mut Prefs, now: i64) -> Vec<Deleted> {
             _ => drop(remove(prefs, id)),
         }
     }
-    save_deleted(prefs, &kept);
+    let cleaned = deleted_list(&kept);
+    if cleaned != list {
+        let _ = prefs.set(DELETED, &cleaned);
+    }
     kept
 }
 
-pub fn save_deleted(prefs: &mut Prefs, deleted: &[Deleted]) -> bool {
+fn deleted_list(deleted: &[Deleted]) -> String {
     let list: Vec<String> = (deleted.iter())
         .map(|d| format!("{}:{}", d.doc.id, d.at))
         .collect();
-    prefs.set(DELETED, &list.join(" ")).is_ok()
+    list.join(" ")
+}
+
+pub fn save_deleted(prefs: &mut Prefs, deleted: &[Deleted]) -> bool {
+    prefs.set(DELETED, &deleted_list(deleted)).is_ok()
 }

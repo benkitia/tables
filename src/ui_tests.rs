@@ -601,6 +601,69 @@ fn a_saved_table_opens_as_it_was() {
     assert!(back[0].sheet == doc.sheet);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn autosave_retries_after_storage_becomes_writable() {
+    let dir = std::env::temp_dir().join(format!("tables-autosave-{}", std::process::id()));
+    let backup = dir.with_extension("backup");
+    let path = dir.join("prefs");
+    let mut tx = rune::Tx::default();
+    std::fs::create_dir(&backup).unwrap();
+    let mut saved = App::with(Prefs::at(backup.join("prefs")));
+    saved.select_doc("budget", &mut tx);
+    saved.change(&mut tx, |s| s.enter(pos("A2"), "Edited budget"));
+    saved.new_doc("Invoices", Default::default(), &mut tx);
+    saved.save();
+    assert!(!saved.save_failed);
+    drop(saved);
+
+    // A regular file in place of the parent directory blocks access even as root.
+    std::fs::File::create_new(&dir).unwrap();
+    let mut app = App::with(Prefs::at(&path));
+    let id = app.doc().id.clone();
+    app.change(&mut tx, |s| s.enter(pos("A2"), "Keep this edit"));
+    app.poll(1.0, &mut tx);
+    assert!(app.save_failed && app.is_unsaved(&id));
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(&backup, &dir).unwrap();
+    app.poll(2.0, &mut tx);
+    assert!(app.save_failed);
+    app.poll(30.0, &mut tx);
+    assert!(!app.save_failed && !app.is_unsaved(&id));
+    let docs = store::load(&Prefs::at(path)).unwrap();
+    assert!(docs.iter().any(|d| d.title == "Invoices"));
+    let budget = docs.iter().find(|d| d.id == "budget").unwrap();
+    assert_eq!(budget.sheet.input(pos("A2")), "Edited budget");
+    let saved = docs.iter().find(|d| d.id == id).unwrap();
+    assert_eq!(saved.sheet.input(pos("A2")), "Keep this edit");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_import_survives_a_save_retry_and_a_delayed_library_load() {
+    let dir = std::env::temp_dir().join(format!("tables-import-{}", std::process::id()));
+    let path = dir.join("prefs");
+    let csv = dir.with_extension("csv");
+    std::fs::write(&csv, "Item,Cost\nTrain,84").unwrap();
+    std::fs::File::create_new(&dir).unwrap();
+    let mut tx = rune::Tx::default();
+    let mut app = App::with(Prefs::at(&path));
+    app.open_file(&csv, &mut tx);
+    let id = app.doc().id.clone();
+    app.poll(1.0, &mut tx);
+    assert!(app.save_failed);
+    let mut reopened = App::with(Prefs::at(&path));
+    assert!(reopened.opening);
+    std::fs::remove_file(&dir).unwrap();
+    app.poll(30.0, &mut tx);
+    assert!(!app.save_failed);
+    reopened.open_file(&csv, &mut tx);
+    assert_eq!(reopened.doc().id, id);
+    std::fs::remove_file(csv).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_long_swipe_deletes_and_undo_puts_the_table_back() {
     for phases in [true, false] {
