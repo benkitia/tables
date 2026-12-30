@@ -638,6 +638,28 @@ fn a_saved_table_opens_as_it_was() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn a_deletion_retries_after_storage_returns() {
+    let dir = std::env::temp_dir().join(format!("tables-trash-{}", std::process::id()));
+    let backup = dir.with_extension("backup");
+    let path = dir.join("prefs");
+    let mut app = App::with(Prefs::at(&path));
+    let mut tx = rune::Tx::default();
+    std::fs::rename(&dir, &backup).unwrap();
+    std::fs::File::create_new(&dir).unwrap();
+    app.delete_doc("trip", &mut tx);
+    assert!(app.save_failed);
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(&backup, &dir).unwrap();
+    app.save();
+    assert!(!app.save_failed);
+    let reopened = App::with(Prefs::at(path));
+    assert!(!reopened.docs.iter().any(|d| d.id == "trip"));
+    assert!(reopened.deleted.iter().any(|d| d.doc.id == "trip"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn autosave_retries_after_storage_becomes_writable() {
     let dir = std::env::temp_dir().join(format!("tables-autosave-{}", std::process::id()));
     let backup = dir.with_extension("backup");

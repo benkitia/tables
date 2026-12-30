@@ -262,6 +262,20 @@ pub struct Deleted {
 
 /// The deleted tables, which keep their saved copies under the same keys as the others.
 const DELETED: &str = "deleted";
+
+/// A failed trash write can still be in memory. Refresh under the store
+/// lock before letting a purge make room for a pending deletion.
+pub fn already_deleted(prefs: &mut Prefs, id: &str) -> bool {
+    prefs.remove(&key("")).is_ok()
+        && prefs
+            .get::<String>(IDS)
+            .is_some_and(|live| !live.split_whitespace().any(|s| s == id))
+        && prefs.get::<String>(DELETED).is_some_and(|list| {
+            list.split_whitespace()
+                .any(|s| s.split_once(':').is_some_and(|(k, _)| k == id))
+        })
+}
+
 /// How long a deleted table is kept.
 pub const KEEP_MS: i64 = 30 * 86_400_000;
 
