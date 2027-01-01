@@ -57,23 +57,21 @@ impl Kind {
         Ok(match self {
             Self::Claude => {
                 let server = &json_settings(text)?["mcpServers"][NAME];
-                server["command"] == exe && server["args"] == json!(["mcp"])
+                claude_command(server) == Some(exe)
             }
             Self::ChatGpt => {
                 let doc = toml_settings(text)?;
                 let server = doc.get("mcp_servers").and_then(|s| s.get(NAME));
-                let get = |key| server.and_then(|s| s.get(key));
-                let args = get("args").and_then(Item::as_array);
-                get("command").and_then(Item::as_str) == Some(exe)
-                    && args
-                        .is_some_and(|a| a.len() == 1 && a.get(0).unwrap().as_str() == Some("mcp"))
-                    && get("enabled").and_then(Item::as_bool) != Some(false)
+                server.is_some_and(|s| {
+                    codex_command(s) == Some(exe)
+                        && s.get("enabled").and_then(Item::as_bool) != Some(false)
+                })
             }
         })
     }
 
     /// The settings with Tables at `exe` added, or taken out.
-    fn edit(self, text: &str, exe: Option<&str>) -> Result<String, String> {
+    fn edit(self, text: &str, exe: &str, on: bool) -> Result<String, String> {
         let odd = || {
             format!(
                 "{}’s settings list servers in a way Tables can’t edit",
@@ -87,10 +85,14 @@ impl Kind {
                     .entry("mcpServers")
                     .or_insert_with(|| json!({}));
                 let servers = servers.as_object_mut().ok_or_else(odd)?;
-                if let Some(exe) = exe {
+                if let Some(server) = servers.get(NAME) {
+                    self.check_ours(claude_command(server), exe, on)?;
+                } else if !on {
+                    return Ok(text.into());
+                }
+                if on {
                     let server = servers.entry(NAME).or_insert_with(|| json!({}));
                     let server = server.as_object_mut().ok_or_else(odd)?;
-                    self.check_ours(server.get("command").and_then(Json::as_str))?;
                     server.insert("command".into(), exe.into());
                     server.insert("args".into(), json!(["mcp"]));
                 } else {
@@ -106,10 +108,14 @@ impl Kind {
                     Item::Table(table)
                 });
                 let servers = servers.as_table_like_mut().ok_or_else(odd)?;
-                if let Some(exe) = exe {
+                if let Some(server) = servers.get(NAME) {
+                    self.check_ours(codex_command(server), exe, on)?;
+                } else if !on {
+                    return Ok(text.into());
+                }
+                if on {
                     let server = servers.entry(NAME).or_insert_with(toml_edit::table);
                     let server = server.as_table_like_mut().ok_or_else(odd)?;
-                    self.check_ours(server.get("command").and_then(Item::as_str))?;
                     server.insert("command", value(exe));
                     server.insert("args", value(Array::from_iter(["mcp"])));
                     server.remove("enabled");
@@ -122,9 +128,12 @@ impl Kind {
     }
 
     /// Refuses to replace somebody else's server that has the same name.
-    fn check_ours(self, command: Option<&str>) -> Result<(), String> {
-        let ours = command.is_none_or(|c| {
-            (Path::new(c).file_name()).is_some_and(|n| n.eq_ignore_ascii_case("tables"))
+    fn check_ours(self, command: Option<&str>, exe: &str, on: bool) -> Result<(), String> {
+        // Reconnecting can repair a moved bundle. Disconnect only the current executable.
+        let ours = command.is_some_and(|c| {
+            let path = Path::new(c);
+            c == exe
+                || (on && path.is_absolute() && path.ends_with("Tables.app/Contents/MacOS/Tables"))
         });
         if ours {
             Ok(())
@@ -135,6 +144,21 @@ impl Kind {
             ))
         }
     }
+}
+
+fn claude_command(server: &Json) -> Option<&str> {
+    if server.get("url").is_some() || server["args"] != json!(["mcp"]) {
+        return None;
+    }
+    server.get("command")?.as_str()
+}
+
+fn codex_command(server: &Item) -> Option<&str> {
+    let args = server.get("args")?.as_array()?;
+    if server.get("url").is_some() || args.len() != 1 || args.get(0)?.as_str()? != "mcp" {
+        return None;
+    }
+    server.get("command")?.as_str()
 }
 
 fn json_settings(text: &str) -> Result<Json, String> {
@@ -238,7 +262,11 @@ impl Connect {
             check_installed(&exe)?;
         }
         let path = kind.settings(&self.home);
-        let text = kind.edit(&read(&path)?, on.then_some(&*exe))?;
+        let current = read(&path)?;
+        let text = kind.edit(&current, &exe, on)?;
+        if current == text {
+            return Ok(());
+        }
         replace(&path, &text).map_err(|e| format!("Couldn’t save its settings: {e}"))
     }
 }
@@ -310,18 +338,22 @@ mod tests {
         let codex = "# mine\nmodel = \"o\" # best\n\n[mcp_servers.zed]\ncommand = 'npx'\n\n[projects.\"/a\"]\ntrust_level = \"trusted\"\n";
         for (kind, text) in [(Kind::Claude, claude), (Kind::ChatGpt, codex)] {
             assert_eq!(kind.is_connected(text, EXE), Ok(false));
-            let on = kind.edit(text, Some(EXE)).unwrap();
+            let on = kind.edit(text, EXE, true).unwrap();
             assert_eq!(kind.is_connected(&on, EXE), Ok(true));
             assert_eq!(kind.is_connected(&on, "/elsewhere/Tables"), Ok(false));
-            assert_eq!(kind.edit(&on, Some(EXE)).unwrap(), on);
-            assert_eq!(kind.edit(&on, None).unwrap(), text);
+            assert_eq!(kind.edit(&on, EXE, true).unwrap(), on);
+            assert_eq!(kind.edit(&on, EXE, false).unwrap(), text);
+            let renamed = "/bin/tables-preview";
+            let on = kind.edit(text, renamed, true).unwrap();
+            assert_eq!(kind.edit(&on, renamed, false).unwrap(), text);
         }
     }
 
     #[test]
     fn a_moved_or_switched_off_tables_is_put_right() {
-        let old = "[mcp_servers.tables]\ncommand = \"/old/Tables\"\nargs = [\"mcp\"]\nenabled = false\nstartup_timeout_sec = 9\n";
-        let new = Kind::ChatGpt.edit(old, Some(EXE)).unwrap();
+        let old = "[mcp_servers.tables]\ncommand = \"/old/Tables.app/Contents/MacOS/Tables\"\nargs = [\"mcp\"]\nenabled = false\nstartup_timeout_sec = 9\n";
+        assert!(Kind::ChatGpt.edit(old, EXE, false).is_err());
+        let new = Kind::ChatGpt.edit(old, EXE, true).unwrap();
         assert_eq!(Kind::ChatGpt.is_connected(&new, EXE), Ok(true));
         assert!(new.contains("startup_timeout_sec = 9"));
     }
@@ -329,14 +361,27 @@ mod tests {
     #[test]
     fn settings_it_cannot_follow_are_refused() {
         let other = r#"{"mcpServers": {"tables": {"command": "/bin/sql"}}}"#;
-        assert!(Kind::Claude.edit(other, Some(EXE)).is_err());
-        assert!(Kind::Claude.edit("{oops", Some(EXE)).is_err());
+        let remote = r#"{"mcpServers":{"tables":{"url":"https://example.invalid/"}}}"#;
+        let unrelated = "[mcp_servers.tables]\ncommand = 'tables'\nargs = ['serve']\n";
+        let relative = "[mcp_servers.tables]\ncommand = './tables'\nargs = ['mcp']\n";
+        let url = "[mcp_servers.tables]\nurl = 'https://example.invalid/'\n";
+        for (kind, text) in [
+            (Kind::Claude, other),
+            (Kind::Claude, remote),
+            (Kind::ChatGpt, unrelated),
+            (Kind::ChatGpt, relative),
+            (Kind::ChatGpt, url),
+        ] {
+            assert!(kind.edit(text, EXE, true).is_err());
+            assert!(kind.edit(text, EXE, false).is_err());
+        }
+        assert!(Kind::Claude.edit("{oops", EXE, true).is_err());
         assert!(
             Kind::Claude
-                .edit(r#"{"mcpServers": []}"#, Some(EXE))
+                .edit(r#"{"mcpServers": []}"#, EXE, true)
                 .is_err()
         );
-        assert!(Kind::ChatGpt.edit("mcp_servers = 3", Some(EXE)).is_err());
-        assert!(Kind::ChatGpt.edit("a = = 1", Some(EXE)).is_err());
+        assert!(Kind::ChatGpt.edit("mcp_servers = 3", EXE, true).is_err());
+        assert!(Kind::ChatGpt.edit("a = = 1", EXE, true).is_err());
     }
 }
