@@ -606,6 +606,23 @@ fn the_list_previews_what_formulas_in_the_first_column_show() {
 }
 
 #[test]
+fn visual_edits_keep_results_but_text_format_recalculates() {
+    let mut app = App::with(Prefs::memory());
+    let mut tx = rune::Tx::default();
+    let mut sheet = crate::engine::Sheet::default();
+    sheet.enter(pos("A1"), "=NOW()");
+    sheet.enter(pos("B1"), "=A1");
+    app.new_doc("Clock", sheet.clone(), &mut tx);
+    app.calc.run(&sheet, 42.0);
+    app.command("bold", &mut tx);
+    app.change(&mut tx, |s| s.set_width(0, 160.0));
+    app.undo(&mut tx, false);
+    assert_eq!(app.calc.value(pos("B1")), crate::engine::Value::Num(42.0));
+    app.command("text", &mut tx);
+    assert_eq!(app.calc.display(app.sheet(), pos("B1")), "=NOW()");
+}
+
+#[test]
 fn a_saved_table_opens_as_it_was() {
     let mut prefs = Prefs::memory();
     let mut w = Window::open();

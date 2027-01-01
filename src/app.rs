@@ -251,13 +251,19 @@ impl App {
         let title = title.filter(|t| *t != doc.title);
         f(&mut doc.sheet);
         if title.is_none() && doc.sheet == before {
+            // Even a no-op paste may have allocated fresh input strings.
+            doc.sheet = before;
             return;
         }
         if let Some(title) = title.filter(|_| i == self.open) {
             self.title = TextEdit::new(title);
         }
         let old = title.map(|t| std::mem::replace(&mut doc.title, t.into()));
+        let recalc = i == self.open && !doc.sheet.same_inputs(&before);
         doc.remember(before, old);
+        if recalc {
+            self.recalc();
+        }
         self.touched_at(i, tx);
     }
 
@@ -276,7 +282,6 @@ impl App {
         self.docs.insert(0, doc);
         if i == self.open {
             self.open = 0;
-            self.recalc();
             self.band = grid::band(self);
         } else if i > self.open {
             self.open += 1;
@@ -304,6 +309,7 @@ impl App {
             return;
         };
         let renamed = title.is_some();
+        let recalc = !doc.sheet.same_inputs(&sheet);
         to.push(Revision {
             sheet: std::mem::replace(&mut doc.sheet, sheet),
             sel: std::mem::replace(&mut doc.sel, sel),
@@ -311,6 +317,9 @@ impl App {
         });
         if renamed {
             self.title = TextEdit::new(doc.title.clone());
+        }
+        if recalc {
+            self.recalc();
         }
         self.touched(tx);
         grid::reveal(self, self.sel().active, tx);
