@@ -395,10 +395,19 @@ impl Sheet {
     /// Changes the style of every cell in a rect. A rect running to the sheet's edge stops at the
     /// part in use, so colouring a column doesn't create a cell in every row.
     pub fn restyle(&mut self, r: Rect, f: impl Fn(&mut Style)) {
-        for p in self.trim(r).iter() {
+        let r = self.trim(r);
+        // Clearing a style can only affect stored cells, even on a whole sheet.
+        let mut blank = Style::default();
+        f(&mut blank);
+        let stored = (blank == Style::default()).then(|| self.filled(r));
+        let apply = |p| {
             let mut cell = self.cells.get(&p).cloned().unwrap_or_default();
             f(&mut cell.style);
             self.put(p, cell);
+        };
+        match stored {
+            Some(positions) => positions.into_iter().for_each(apply),
+            None => r.iter().for_each(apply),
         }
     }
 

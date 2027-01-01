@@ -260,6 +260,24 @@ fn a_cut_must_fit_and_must_not_erase_new_edits() {
 }
 
 #[test]
+fn styling_a_large_selection_limits_new_cells_but_allows_clearing() {
+    let mut w = Window::blank();
+    w.rt.update(|app, tx| {
+        app.change(tx, |s| s.enter(pos("D25001"), "kept"));
+        app.select(pos("A1"), pos("D25001"));
+        app.command("bold", tx);
+        assert_eq!(app.sheet().cells().len(), 1);
+        app.select(pos("A1"), pos("A1"));
+        app.command("bold", tx);
+        assert!(app.sheet().style(pos("A1")).bold);
+        app.select(pos("A1"), pos("D25001"));
+        app.command("bold", tx);
+        assert_eq!(app.sheet().cells().len(), 1);
+        assert_eq!(app.sheet().input(pos("D25001")), "kept");
+    });
+}
+
+#[test]
 fn rows_from_another_app_paste_as_cells() {
     let mut w = Window::blank();
     w.click_cell("B2");
@@ -890,6 +908,31 @@ mod agent {
         w.agent("delete_rows_or_columns", json!({"table": id, "at": "B"}))
             .unwrap();
         assert_eq!(w.input("B5"), "x");
+    }
+
+    #[test]
+    fn sparse_formatting_counts_new_positions_including_the_gaps() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        w.agent(
+            "write_cells",
+            json!({"table": id, "start": "ZZ100000", "rows": [[1]]}),
+        )
+        .unwrap();
+        let args = json!({"table": id, "range": "A2:J2002", "bold": true});
+        assert!(
+            w.agent("format_cells", args)
+                .unwrap_err()
+                .contains("too many")
+        );
+        for (range, bold) in [("J2002", true), ("A2:J2002", false)] {
+            w.agent(
+                "format_cells",
+                json!({"table": id, "range": range, "bold": bold}),
+            )
+            .unwrap();
+        }
+        assert_eq!(w.rt.state.sheet().cells().len(), 1);
     }
 
     #[test]

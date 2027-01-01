@@ -15,6 +15,7 @@ use crate::{store, sync::fnv};
 
 impl App {
     pub fn select(&mut self, active: Pos, far: Pos) {
+        self.notice = None;
         self.doc_mut().select(Selection { active, far });
         self.popover = None;
     }
@@ -93,6 +94,9 @@ impl App {
         if tx.text_focused() || self.editing.is_some() {
             return false;
         }
+        if matches!(ev.key, Key::Escape) {
+            self.notice = None;
+        }
         if let Some(step) = grid::arrow(&ev.key) {
             if cmd {
                 self.jump(step, shift, tx);
@@ -122,6 +126,7 @@ impl App {
 
     /// Runs a named command. Menus, keys and the toolbar all come here.
     pub fn command(&mut self, id: &str, tx: &mut Tx) -> bool {
+        self.notice = None;
         self.popover = None;
         // These leave a cell being edited as it is.
         match id {
@@ -265,7 +270,23 @@ impl App {
     }
 
     pub fn restyle(&mut self, tx: &mut Tx, f: impl Fn(&mut Style)) {
-        let r = self.sel().rect();
+        self.notice = None;
+        let r = self.sheet().trim(self.sel().rect());
+        // Allow a full column of new styles, but don't accidentally create
+        // millions of empty cells when formatting a sparse selection.
+        let size = r.cols() * r.rows();
+        if size > MAX_ROWS {
+            let mut blank = Style::default();
+            f(&mut blank);
+            if blank != Style::default()
+                && self.sheet().cells_in(r).count() < (size - MAX_ROWS) as usize
+            {
+                let message = "Format at most 100,000 empty cells at a time.";
+                self.notice = Some(message);
+                tx.announce(message, rune::LiveRegion::Assertive);
+                return;
+            }
+        }
         self.change(tx, |s| s.restyle(r, f));
     }
 
