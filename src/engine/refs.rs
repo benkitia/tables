@@ -27,7 +27,7 @@ impl fmt::Display for Pos {
 }
 
 /// An inclusive rectangle of cells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rect {
     pub min: Pos,
     pub max: Pos,
@@ -51,6 +51,13 @@ impl Rect {
 
     pub fn rows(&self) -> u32 {
         self.max.row - self.min.row + 1
+    }
+
+    pub(super) fn clip(self, (cols, rows): (u32, u32)) -> Option<Self> {
+        (self.min.col < cols && self.min.row < rows).then(|| Self {
+            min: self.min,
+            max: Pos::new(self.max.col.min(cols - 1), self.max.row.min(rows - 1)),
+        })
     }
 
     /// The rectangle starting here with the given shape, as in SUMIF's sum range.

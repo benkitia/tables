@@ -235,6 +235,61 @@ fn functions_match_known_results() {
 }
 
 #[test]
+fn repeated_lookups_observe_only_the_prefix_through_the_first_match() {
+    let mut s = sheet(&[
+        ("A1", "Kiwi"),
+        ("A2", "=TODAY()"),
+        ("A3", "Pear"),
+        ("A4", "=NOW()"),
+        ("A5", "KIWI"),
+        ("B1", "10"),
+        ("B5", "50"),
+        ("D1", "=XLOOKUP(\"kiwi\",A:A,B:B)"),
+        ("D2", "=MATCH(\"pear\",A1:A64,0)"),
+        ("D3", "=VLOOKUP(\"K*\",A1:B64,2,FALSE)"),
+    ]);
+    // Earlier misses read both clocks. The wildcard in D3 still scans this range.
+    for row in 0..64 {
+        s.enter(Pos::new(2, row), "=MATCH(\"missing\",A1:A64,0)");
+    }
+    let mut c = calc(&s);
+    assert_eq!(c.clock_range(pos("C64")).unwrap().count(), 1);
+    assert_eq!(c.value(pos("D1")), Value::Num(10.0));
+    assert_eq!(c.clock_range(pos("D1")), None);
+    assert_eq!(c.value(pos("D2")), Value::Num(3.0));
+    assert_eq!(c.clock_range(pos("D2")).unwrap().count(), 86_400);
+    assert_eq!(c.value(pos("D3")), Value::Num(10.0));
+    assert_eq!(c.clock_range(pos("D3")), None);
+
+    s.enter(pos("A1"), "Apple");
+    c.run(&s, now());
+    assert_eq!(c.value(pos("D1")), Value::Num(50.0));
+    assert_eq!(c.clock_range(pos("D1")).unwrap().count(), 1);
+}
+
+#[test]
+fn repeated_numeric_lookups_choose_the_first_match_in_sheet_order() {
+    let mut s = sheet(&[
+        ("A1", "1.0000000000000016"),
+        ("B1", "1.0000000000000009"),
+        ("C1", "1"),
+        ("A2", "first"),
+        ("B2", "second"),
+        ("BL1", "7"),
+    ]);
+    for row in 0..64 {
+        s.enter(Pos::new(0, row + 2), "=MATCH(8,A1:BL1,0)");
+    }
+    // A and B compare equal, as do B and C. A and C differ.
+    for (addr, key) in [("B3", "B1"), ("B4", "C1")] {
+        s.enter(pos(addr), &format!("=HLOOKUP({key},A1:BL2,2,FALSE)"));
+    }
+    let c = calc(&s);
+    assert_eq!(c.display(&s, pos("B3")), "first");
+    assert_eq!(c.display(&s, pos("B4")), "second");
+}
+
+#[test]
 fn conditional_totals_include_blanks_outside_the_used_area() {
     check(&[
         ("=COUNTIF(A2:A10,\"\")", "5"),
