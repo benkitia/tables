@@ -55,7 +55,8 @@ pub enum Expr {
     Plus(Box<Expr>),
     Percent(Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
-    Call(String, Vec<Expr>),
+    /// Each call has a slot for its choice of result during evaluation.
+    Call(Box<str>, Box<[Expr]>, usize),
 }
 
 impl Expr {
@@ -67,9 +68,9 @@ impl Expr {
                 a.collect_reads(reads);
                 b.collect_reads(reads);
             }
-            Expr::Call(name, args) => {
-                if matches!(name.as_str(), "SUMIF" | "AVERAGEIF")
-                    && let [Expr::Ref(r), test, Expr::Ref(target)] = args.as_slice()
+            Expr::Call(name, args, _) => {
+                if matches!(name.as_ref(), "SUMIF" | "AVERAGEIF")
+                    && let [Expr::Ref(r), test, Expr::Ref(target)] = args.as_ref()
                 {
                     reads.push(r.rect());
                     test.collect_reads(reads);
@@ -275,6 +276,7 @@ pub fn parse(src: &str) -> Result<Expr, ErrorKind> {
         toks: &toks,
         i: 0,
         depth: 0,
+        calls: 0,
     };
     let (e, _) = p.binary(0)?;
     if p.i == toks.len() {
@@ -288,6 +290,7 @@ struct Parser<'a> {
     toks: &'a [Token],
     i: usize,
     depth: u32,
+    calls: usize,
 }
 
 /// Bounds the parser's recursion through parentheses and prefix operators.
@@ -372,10 +375,13 @@ impl Parser<'_> {
                 }
             }
             Tok::Name(name) if self.eat(&Tok::Open) => {
+                let slot = self.calls;
+                self.calls += 1;
+                let call = |args: Vec<Expr>| Expr::Call(name.into(), args.into(), slot);
                 let mut args = Vec::new();
                 let mut height = 0;
                 if self.eat(&Tok::Close) {
-                    return Ok((Expr::Call(name, args), deeper(height)?));
+                    return Ok((call(args), deeper(height)?));
                 }
                 loop {
                     let (arg, h) = match self.peek() {
@@ -385,7 +391,7 @@ impl Parser<'_> {
                     height = height.max(h);
                     args.push(arg);
                     if self.eat(&Tok::Close) {
-                        return Ok((Expr::Call(name, args), deeper(height)?));
+                        return Ok((call(args), deeper(height)?));
                     }
                     if !self.eat(&Tok::Comma) {
                         return Err(ErrorKind::Parse);

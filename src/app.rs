@@ -227,6 +227,7 @@ impl App {
     }
 
     pub fn recalc(&mut self) {
+        self.doc_mut().preview.take();
         let sheet = self.doc().sheet.clone();
         self.calc.run(&sheet, now_serial());
     }
@@ -278,6 +279,7 @@ impl App {
     pub fn touched_at(&mut self, i: usize, tx: &mut Tx) {
         self.undeletes.clear();
         let mut doc = self.docs.remove(i);
+        doc.preview.take();
         doc.modified = now_ms();
         if !self.unsaved.contains(&doc.id) {
             self.unsaved.push(doc.id.clone());
@@ -435,6 +437,11 @@ impl App {
     pub fn settle(&mut self, tx: &mut Tx) {
         self.commit(tx);
         self.rename(tx);
+        // A filter may have hidden this row while the grid recalculated.
+        // Keep the displayed result before switching to a different table.
+        if self.doc().preview.borrow().is_none() {
+            crate::ui::preview(self, self.doc(), true);
+        }
         self.save();
         #[cfg(target_arch = "wasm32")]
         tx.set_confirm_leave(self.save_failed);
@@ -656,6 +663,7 @@ impl App {
         if i == self.open && !self.is_renaming() {
             self.title = TextEdit::new(title.clone());
         }
+        self.docs[i].preview.take();
         let doc = &mut self.docs[i];
         doc.modified = modified;
         let old = (doc.title != title).then(|| std::mem::replace(&mut doc.title, title));
@@ -678,19 +686,24 @@ impl App {
 
     /// The tables that match the search, in list order.
     pub fn listed(&self) -> impl Iterator<Item = &Doc> {
-        let q = self.search.text.trim().to_lowercase();
+        let matches = self.search_filter();
         let docs: Box<dyn Iterator<Item = &Doc>> = if self.showing_deleted {
             Box::new(self.deleted.iter().map(|d| &d.doc))
         } else {
             Box::new(self.docs.iter())
         };
-        docs.filter(move |d| {
+        docs.filter(move |d| matches(d))
+    }
+
+    pub fn search_filter(&self) -> impl Fn(&Doc) -> bool {
+        let q = self.search.text.trim().to_lowercase();
+        move |d| {
             q.is_empty()
                 || d.title.to_lowercase().contains(&q)
                 || d.sheet
                     .cells()
                     .values()
                     .any(|c| c.input.to_lowercase().contains(&q))
-        })
+        }
     }
 }

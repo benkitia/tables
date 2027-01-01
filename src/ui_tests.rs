@@ -603,6 +603,43 @@ fn the_list_previews_what_formulas_in_the_first_column_show() {
     // Off screen, the table has no results of its own until it's opened.
     w.click("table-budget");
     assert_eq!(label(&w), "Untitled, Bench press");
+    w.rt.update(|app, tx| {
+        let i = app.docs.iter().position(|d| d.id == id).unwrap();
+        app.change_at(i, tx, |s| s.enter(pos("C1"), "Deadlift"));
+    });
+    w.frames(1);
+    assert_eq!(label(&w), "Untitled, Deadlift");
+}
+
+#[test]
+fn a_filtered_preview_keeps_the_grid_result_and_only_its_clock_dependencies() {
+    let mut app = App::with(Prefs::memory());
+    let mut tx = rune::Tx::default();
+    let mut sheet = crate::engine::Sheet::default();
+    sheet.enter(pos("A1"), "=RAND()");
+    sheet.enter(pos("A2"), "=IF(B1=1,TODAY(),C1)");
+    sheet.enter(pos("B1"), "1");
+    sheet.enter(pos("C1"), "=NOW()");
+    sheet.enter(pos("A3"), "Third");
+    sheet.enter(pos("A4"), "=NOW()");
+    app.new_doc("Hidden", sheet.clone(), &mut tx);
+    app.search = rune::TextEdit::new("Monthly Budget");
+    app.calc.run(&sheet, 42.5);
+    let displayed = app.calc.display(&sheet, pos("A1"));
+    let old_day = app.calc.display(&sheet, pos("A2"));
+    app.select_doc("budget", &mut tx);
+
+    {
+        let preview = app.docs[0].preview.borrow();
+        let preview = preview.as_ref().unwrap();
+        assert_eq!(preview.through, 3);
+        assert_eq!(preview.rows[1].valid, Some(42 * 86_400..43 * 86_400));
+    }
+    app.search.clear();
+    let shown = crate::ui::preview(&app, &app.docs[0], false);
+    assert!(shown.starts_with(&format!("{displayed}, ")));
+    assert!(!shown.contains(&old_day));
+    assert!(shown.ends_with(", Third"));
 }
 
 #[test]

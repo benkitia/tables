@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use super::date;
-use super::eval::{Arg, Env, Res, Sum};
+use super::eval::{Arg, Clock, Computed, Env, Res, Sum};
 use super::parse::Expr;
 use super::refs::{Pos, Rect};
 use super::value::{ErrorKind, Format, Value, display, grouped, round_half_up, rounding_noise};
@@ -210,13 +210,14 @@ impl Args<'_, '_> {
                 Arg::Missing => visit(0.0),
                 Arg::Val(v) => visit(v.as_num()?),
                 Arg::Range(r) => {
-                    for (_, v) in self.env.filled(r) {
+                    self.env.filled(r).try_for_each(|(_, v)| {
                         match v {
                             Value::Num(n) => visit(*n),
                             Value::Err(e) => return Err(*e),
                             _ => {}
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
             }
         }
@@ -323,10 +324,10 @@ impl Args<'_, '_> {
         Ok(pairs)
     }
 
-    fn matches_at(&self, pairs: &[(Rect, Criterion)], base: Pos, p: Pos, v: &Value) -> bool {
+    fn matches_at(&self, pairs: &[(Rect, Criterion)], base: Pos, p: Pos, v: &Computed) -> bool {
         pairs.iter().all(|(r, c)| {
             if r.min == base {
-                return c.matches(v);
+                return c.matches(self.env.read(v));
             }
             let at = Pos::new(
                 r.min.col + (p.col - base.col),
@@ -343,8 +344,10 @@ impl Args<'_, '_> {
             let (r, c) = pairs.swap_remove(i);
             return Ok(self
                 .env
-                .filled(r)
-                .filter(|(p, v)| c.matches(v) && self.matches_at(&pairs, r.min, *p, v))
+                .cells(r)
+                .filter(|(p, v)| {
+                    c.matches(self.env.read(v)) && self.matches_at(&pairs, r.min, *p, v)
+                })
                 .count());
         }
         // Every blank matches, including those beyond the last used cell. Subtract
@@ -412,12 +415,12 @@ impl Args<'_, '_> {
                             .is_some());
                 let matches = |offset| {
                     column(r, offset, stop)
-                        .filter(|(_, cell)| !test_first || c.matches(&cell.value))
+                        .filter(|(_, cell)| !test_first || c.matches(self.env.read(cell)))
                 };
                 let mut candidates = matches(start);
                 while let Some((&p, cell)) = candidates.next() {
-                    let value = if r == range {
-                        &cell.value
+                    let target = if r == range {
+                        cell
                     } else {
                         let offset = p.row - r.min.row;
                         let row = range.min.row + offset;
@@ -437,11 +440,11 @@ impl Args<'_, '_> {
                             continue;
                         }
                         amounts.next();
-                        &amount.value
+                        amount
                     };
-                    if (test_first || c.matches(&cell.value))
-                        && self.matches_at(&pairs, r.min, p, &cell.value)
-                        && let Some(n) = number(value)
+                    if (test_first || c.matches(self.env.read(cell)))
+                        && self.matches_at(&pairs, r.min, p, cell)
+                        && let Some(n) = number(self.env.read(target))
                     {
                         nums.push(n?);
                     }
@@ -451,9 +454,9 @@ impl Args<'_, '_> {
         }
         let hits = self
             .env
-            .filled(range)
+            .cells(range)
             .filter(|(p, v)| self.matches_at(&pairs, range.min, *p, v))
-            .filter_map(|(p, v)| Some((p, number(v)?)));
+            .filter_map(|(p, v)| Some((p, number(self.env.read(v))?)));
         if range.cols() > 1 {
             // When all criteria accept blanks, preserve the original row order.
             let mut hits: Vec<_> = hits.collect();
@@ -678,8 +681,17 @@ pub(super) fn check_len(n: usize) -> Res<()> {
     if n > MAX_TEXT { Err(BAD) } else { Ok(()) }
 }
 
-pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
+pub fn call(env: &Env<'_>, name: &str, args: &[Expr], slot: usize) -> Res<Value> {
     let a = Args { env, args };
+    let select = |i| {
+        let value = a.raw(i)?;
+        let mut choices = env.choices.borrow_mut();
+        if choices.len() <= slot {
+            choices.resize(slot + 1, None);
+        }
+        choices[slot] = Some(i);
+        Ok(value)
+    };
     let num = |n: f64| Ok(Value::num(n));
     let count = |n: usize| Ok(Value::Num(n as f64));
     let text = |s: String| {
@@ -910,13 +922,13 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
             if branch == 2 && a.len() < 3 {
                 Ok(Value::Bool(false))
             } else {
-                zero_if_empty(a.raw(branch)?)
+                zero_if_empty(select(branch)?)
             }
         }
         "IFS" => {
             for i in (0..a.len()).step_by(2) {
                 if a.val(i)?.as_bool()? {
-                    return zero_if_empty(a.raw(i + 1)?);
+                    return zero_if_empty(select(i + 1)?);
                 }
             }
             Err(ErrorKind::NA)
@@ -926,12 +938,12 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
             let mut i = 1;
             while i + 1 < a.len() {
                 if a.val(i)?.compare(&v).is_eq() {
-                    return a.raw(i + 1);
+                    return select(i + 1);
                 }
                 i += 2;
             }
             if i < a.len() {
-                a.raw(i)
+                select(i)
             } else {
                 Err(ErrorKind::NA)
             }
@@ -939,12 +951,12 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
         "AND" => Ok(Value::Bool(a.bools()?.into_iter().all(|b| b))),
         "OR" => Ok(Value::Bool(a.bools()?.into_iter().any(|b| b))),
         "NOT" => Ok(Value::Bool(!a.val(0)?.as_bool()?)),
-        "IFERROR" => match a.raw(0)? {
-            Value::Err(_) => a.raw(1),
+        "IFERROR" => match select(0)? {
+            Value::Err(_) => select(1),
             v => zero_if_empty(v),
         },
-        "IFNA" => match a.raw(0)? {
-            Value::Err(ErrorKind::NA) => a.raw(1),
+        "IFNA" => match select(0)? {
+            Value::Err(ErrorKind::NA) => select(1),
             v => zero_if_empty(v),
         },
         "ISBLANK" => Ok(Value::Bool(a.raw(0)? == Value::Empty)),
@@ -989,7 +1001,7 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
                     let (dc, dr) = if keys.cols() == 1 { (0, i) } else { (i, 0) };
                     zero_if_empty(env.get(Pos::new(results.min.col + dc, results.min.row + dr)))
                 }
-                Err(_) if a.has(3) => a.raw(3),
+                Err(_) if a.has(3) => select(3),
                 Err(e) => Err(e),
             }
         }
@@ -1027,7 +1039,7 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
             if i < 1 || i as usize >= a.len() {
                 Err(BAD)
             } else {
-                a.raw(i as usize)
+                select(i as usize)
             }
         }
         "ROW" => num(f64::from(if a.has(0) {
@@ -1135,8 +1147,14 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
         }
 
         // Dates
-        "TODAY" => num(env.now.floor()),
-        "NOW" => num(env.now),
+        "TODAY" => {
+            env.observe(Clock::Day);
+            num(env.now.floor())
+        }
+        "NOW" => {
+            env.observe(Clock::Second);
+            num(env.now)
+        }
         "DATE" => {
             let (y, m, d) = (a.int(0)?, a.int(1)?, a.int(2)?);
             let y = if (0..1900).contains(&y) { y + 1900 } else { y };

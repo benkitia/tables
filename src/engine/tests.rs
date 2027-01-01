@@ -395,6 +395,40 @@ fn results_take_the_format_of_what_they_total() {
 }
 
 #[test]
+fn a_conditional_result_takes_its_format_from_the_selected_value() {
+    let shared = "=SUM(1/(2-ROW()),SWITCH(ROW(),1,TODAY(),0))";
+    let mut s = sheet(&[
+        ("A1", "1"),
+        ("A2", "$12"),
+        ("A3", "=TODAY()"),
+        ("B1", "=IF(A1,1000,NOW())"),
+        ("B2", "=ROUND(IF(A1,A2,A3),0)"),
+        ("B3", "=IFERROR(7,A3)"),
+        ("B4", "=CHOOSE(2,A3,A2)"),
+        ("B5", "=IFS(FALSE,A3,TRUE,A2)"),
+        ("B6", "=SWITCH(A1,1,A2,A3)"),
+        ("B7", "=XLOOKUP(0,A1,A3,A2)"),
+        ("C1", shared),
+        ("C2", shared),
+    ]);
+    let mut c = calc(&s);
+    // C2 stops at division by zero before choosing a branch.
+    assert_eq!(c.values()[&pos("C1")].format, Format::Date);
+    assert_eq!(c.values()[&pos("C2")].format, Format::Auto);
+    assert_eq!(c.display(&s, pos("B1")), "1000");
+    assert_eq!(c.display(&s, pos("B3")), "7");
+    for p in ["B2", "B4", "B5", "B6", "B7"] {
+        assert_eq!(c.display(&s, pos(p)), "$12.00", "{p}");
+    }
+    s.enter(pos("A1"), "0");
+    c.run(&s, now());
+    assert_eq!(c.display(&s, pos("B1")), "Dec 21, 2026 12:00 PM");
+    for p in ["B2", "B6", "B7"] {
+        assert_eq!(c.display(&s, pos(p)), "Dec 21, 2026", "{p}");
+    }
+}
+
+#[test]
 fn circular_formulas_say_so_and_others_still_compute() {
     let s = sheet(&[
         ("A1", "=B1"),
