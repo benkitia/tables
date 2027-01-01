@@ -168,17 +168,31 @@ fn key(id: &str) -> String {
 /// An empty Prefs can mean a read error. Removing the unused empty-id key
 /// reloads under the store's lock and returns an error if it is unavailable.
 pub fn ready(prefs: &mut Prefs) -> bool {
-    prefs.contains(IDS) || prefs.remove(&key("")).is_ok()
+    prefs.contains(IDS) || refresh(prefs)
+}
+
+pub fn refresh(prefs: &mut Prefs) -> bool {
+    prefs.remove(&key("")).is_ok()
+}
+
+pub fn read_doc(prefs: &Prefs, id: &str) -> Option<Doc> {
+    let saved = Saved::parse(&prefs.get::<String>(&key(id))?)?;
+    let (title, modified) = (saved.title.clone(), saved.modified);
+    Some(Doc::new(id.into(), title, modified, saved.sheet()))
 }
 
 pub fn load(prefs: &Prefs) -> Option<Vec<Doc>> {
     let ids: String = prefs.get(IDS)?;
-    let docs = ids.split_whitespace().filter_map(|id| {
-        let saved = Saved::parse(&prefs.get::<String>(&key(id))?)?;
-        let (title, modified) = (saved.title.clone(), saved.modified);
-        Some(Doc::new(id.into(), title, modified, saved.sheet()))
-    });
-    Some(docs.collect())
+    Some(
+        ids.split_whitespace()
+            .filter_map(|id| read_doc(prefs, id))
+            .collect(),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn indexes(prefs: &Prefs) -> (Option<String>, String) {
+    (prefs.get(IDS), prefs.get(DELETED).unwrap_or_default())
 }
 
 pub fn save(prefs: &mut Prefs, doc: &Doc) -> bool {
@@ -251,6 +265,14 @@ pub fn save_ids(prefs: &mut Prefs, docs: &[Doc]) -> bool {
     prefs.set(IDS, &ids(docs)).is_ok()
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn restore_id(prefs: &mut Prefs, id: &str) -> bool {
+    let Some(ids) = prefs.get::<String>(IDS) else {
+        return false;
+    };
+    prefs.set(IDS, &format!("{ids} {id}")).is_ok()
+}
+
 /// Only a successful table write refreshes the cached index. A retry with
 /// no table to write still has to commit the current list.
 pub fn save_edits(prefs: &mut Prefs, docs: &[Doc], edits: &[String]) -> bool {
@@ -283,7 +305,7 @@ const DELETED: &str = "deleted";
 /// A failed trash write can still be in memory. Refresh under the store
 /// lock before letting a purge make room for a pending deletion.
 pub fn already_deleted(prefs: &mut Prefs, id: &str) -> bool {
-    prefs.remove(&key("")).is_ok()
+    refresh(prefs)
         && prefs
             .get::<String>(IDS)
             .is_some_and(|live| !live.split_whitespace().any(|s| s == id))
@@ -298,6 +320,10 @@ pub const KEEP_MS: i64 = 30 * 86_400_000;
 
 /// The deleted tables, newest first. Ones kept their full time are deleted for good.
 pub fn load_deleted(prefs: &mut Prefs, now: i64) -> Vec<Deleted> {
+    read_deleted(prefs, now, cfg!(not(target_arch = "wasm32")))
+}
+
+pub fn read_deleted(prefs: &mut Prefs, now: i64, cleanup: bool) -> Vec<Deleted> {
     let list: String = prefs.get(DELETED).unwrap_or_default();
     if list.is_empty() {
         return Vec::new();
@@ -313,24 +339,22 @@ pub fn load_deleted(prefs: &mut Prefs, now: i64) -> Vec<Deleted> {
             continue;
         }
         let at = at.parse().unwrap_or(now);
-        let saved = prefs.get::<String>(&key(id)).and_then(|s| Saved::parse(&s));
-        match saved {
-            Some(saved) if now - at < KEEP_MS => {
-                let (title, modified) = (saved.title.clone(), saved.modified);
-                let doc = Doc::new(id.into(), title, modified, saved.sheet());
-                kept.push(Deleted { doc, at });
-            }
-            _ => drop(remove(prefs, id)),
+        if now.saturating_sub(at) < KEEP_MS
+            && let Some(doc) = read_doc(prefs, id)
+        {
+            kept.push(Deleted { doc, at });
+        } else if cleanup {
+            remove(prefs, id);
         }
     }
     let cleaned = deleted_list(&kept);
-    if cleaned != list {
+    if cleanup && cleaned != list {
         let _ = prefs.set(DELETED, &cleaned);
     }
     kept
 }
 
-fn deleted_list(deleted: &[Deleted]) -> String {
+pub fn deleted_list(deleted: &[Deleted]) -> String {
     let list: Vec<String> = (deleted.iter())
         .map(|d| format!("{}:{}", d.doc.id, d.at))
         .collect();
