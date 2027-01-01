@@ -75,6 +75,8 @@ struct Change {
     id: String,
     /// What the app had when compared. If that has moved on, the change waits for another round.
     had: Option<String>,
+    /// The folder's hash, or None for a deletion.
+    incoming: Option<u64>,
     to: To,
 }
 
@@ -219,6 +221,7 @@ impl Syncer {
             changes.push(Change {
                 id,
                 had: had.cloned(),
+                incoming: b,
                 to,
             });
         }
@@ -650,6 +653,14 @@ impl App {
         }
     }
 
+    /// Discard a stale snapshot. The next successful save reconnects the
+    /// worker with both the new tables and their matching sync history.
+    fn pause_sync(&self) {
+        if let Some(worker) = &self.link.worker {
+            worker.send(Msg::Saved(None)).ok();
+        }
+    }
+
     pub fn snapshot(&self) -> Option<Snapshot> {
         Some(Snapshot {
             dir: self.link.dir.clone()?,
@@ -714,10 +725,7 @@ impl App {
         self.link.dir = dir;
         self.save_link();
         if self.save_failed {
-            // Stop watching the previous folder even if the new snapshot must wait.
-            if let Some(worker) = &self.link.worker {
-                worker.send(Msg::Saved(None)).ok();
-            }
+            self.pause_sync();
         } else {
             self.tables_saved();
         }
@@ -726,6 +734,31 @@ impl App {
     pub fn load_link(&mut self) {
         let pending = self.link.unsaved.then(|| self.link.dir.take());
         (self.link.dir, self.link.synced) = store::load_link(&self.prefs);
+        // A crash may leave only part of an incoming batch on disk. Agree
+        // only to the entries whose new contents or absence survived.
+        let staged: Vec<_> = self
+            .link
+            .synced
+            .extract_if(.., |id, _| id.starts_with(['+', '!']))
+            .collect();
+        if !staged.is_empty() {
+            let saved = store::raw(&self.prefs);
+            for (tag, h) in staged {
+                let id = &tag[1..];
+                if tag.starts_with('!') {
+                    if !saved.contains_key(id) {
+                        self.link.synced.remove(id);
+                    }
+                } else if saved
+                    .get(id)
+                    .and_then(|s| Saved::parse(s))
+                    .is_some_and(|s| hash(&s) == h)
+                {
+                    self.link.synced.insert(id.into(), h);
+                }
+            }
+            self.save_link();
+        }
         if let Some(dir) = pending {
             self.keep_in(dir);
         }
@@ -733,7 +766,7 @@ impl App {
 
     /// Takes in what changed in the folder. Returns what it made of each table, and whether that
     /// was everything.
-    pub fn absorb(&mut self, work: Work, tx: &mut Tx) -> (Vec<(String, Option<u64>)>, bool) {
+    pub fn absorb(&mut self, mut work: Work, tx: &mut Tx) -> (Vec<(String, Option<u64>)>, bool) {
         if self.link.dir.as_ref() != Some(&work.dir) {
             return (Vec::new(), true);
         }
@@ -742,45 +775,71 @@ impl App {
         }
         let mut done = Vec::new();
         let total = work.changes.len();
-        let saved = (total > 0).then(|| store::raw(&self.prefs));
-        for change in work.changes {
-            let id = &change.id;
-            let busy = self.doc().id == *id && (self.editing.is_some() || self.is_renaming());
-            let stale = self.is_unsaved(id)
-                || saved.as_ref().and_then(|s| s.get(id)) != change.had.as_ref();
-            if stale || (busy && matches!(change.to, To::Remove)) {
-                continue;
+        if total > 0 {
+            let saved = store::raw(&self.prefs);
+            work.changes.retain(|change| {
+                let id = &change.id;
+                let busy = self.doc().id == *id && (self.editing.is_some() || self.is_renaming());
+                !self.is_unsaved(id)
+                    && saved.get(id) == change.had.as_ref()
+                    && !(busy && matches!(change.to, To::Remove))
+            });
+        }
+        if !work.changes.is_empty() {
+            // Journal the intended versions alongside the previous agreement
+            // in one atomic write. Neither prefix can occur in a tidy_id.
+            let mut staged = work.synced.clone();
+            for change in &work.changes {
+                let tag = if change.incoming.is_some() { '+' } else { '!' };
+                staged.insert(format!("{tag}{}", change.id), change.incoming.unwrap_or(0));
             }
-            let hash = match change.to {
+            if !store::save_link(&mut self.prefs, Some(&work.dir), &staged) {
+                self.save_failed = true;
+                self.pause_sync();
+                return (Vec::new(), false);
+            }
+            self.link.unsaved = true;
+        }
+        for change in work.changes {
+            if self.save_failed {
+                break;
+            }
+            let id = &change.id;
+            match change.to {
                 To::Remove => {
                     if let Some(i) = self.docs.iter().position(|d| d.id == *id) {
                         self.remove_doc(i, tx);
                     }
-                    None
                 }
-                To::Take(there) => {
-                    let hash = hash(&there);
-                    self.take(id, there);
-                    Some(hash)
-                }
+                To::Take(there) => self.take(id, there),
                 To::KeepBoth(there) => {
                     if let Some(d) = self.docs.iter().find(|d| d.id == *id) {
                         let (title, sheet) = (copy_title(&d.title), d.sheet.clone());
                         self.add_doc(&title, sheet);
-                        store::save(&mut self.prefs, &self.docs[0]);
+                        // Never overwrite the original until the local copy
+                        // can be reopened by its new id after a restart.
+                        if !store::save(&mut self.prefs, &self.docs[0])
+                            || !store::save_ids(&mut self.prefs, &self.docs)
+                        {
+                            let copy = self.docs.remove(0);
+                            self.open -= 1;
+                            store::remove(&mut self.prefs, &copy.id);
+                            self.save_failed = true;
+                            break;
+                        }
                     }
-                    let hash = hash(&there);
                     self.take(id, there);
-                    Some(hash)
                 }
-            };
-            done.push((change.id, hash));
+            }
+            done.push((change.id, change.incoming));
         }
         if !done.is_empty() {
             let open = self.doc().id.clone();
             (self.docs).sort_by_key(|d| std::cmp::Reverse(d.modified));
             self.open = self.docs.iter().position(|d| d.id == open).unwrap_or(0);
-            store::save_ids(&mut self.prefs, &self.docs);
+            if !self.save_failed {
+                self.save_failed = !store::save_ids(&mut self.prefs, &self.docs);
+            }
             tx.instant();
         }
         let mut synced = work.synced;
@@ -791,7 +850,17 @@ impl App {
             };
         }
         self.link.trouble = work.trouble;
-        self.save_synced(synced);
+        if self.save_failed && !done.is_empty() {
+            // Autosave must commit these incoming edits before their history.
+            self.link.synced = synced;
+            self.link.unsaved = true;
+        } else {
+            self.save_synced(synced);
+        }
+        if self.save_failed && total > 0 {
+            self.pause_sync();
+            return (Vec::new(), false);
+        }
         // A deferred change retries on SETTLE. Sending the same snapshot here would
         // immediately wake the worker again for as long as the person keeps typing.
         if !done.is_empty() {
@@ -1004,6 +1073,38 @@ mod tests {
         assert!(a.doc("mortgage").is_none());
         assert_eq!(a.app.docs.len(), 4);
         assert_eq!(shared.files().len(), 4);
+    }
+
+    #[test]
+    fn a_restart_only_accepts_the_part_of_an_incoming_batch_that_reached_disk() {
+        let shared = Shared::new("partial");
+        let (mut a, mut b) = (Mac::joined(&shared), Mac::joined(&shared));
+        b.set("books", "new version");
+        b.delete("trip");
+        b.delete("mortgage");
+        b.sync();
+        let mut pending = a.app.link.synced.clone();
+        let books = Saved::of(b.doc("books").unwrap());
+        pending.insert("+books".into(), hash(&books));
+        pending.insert("!trip".into(), 0);
+        pending.insert("!mortgage".into(), 0);
+        assert!(store::save_link(
+            &mut a.app.prefs,
+            Some(&shared.0),
+            &pending
+        ));
+        a.app.take("books", books);
+        a.delete("trip");
+        // The process is interrupted before it applies the mortgage deletion.
+        b.delete("books");
+        b.app.restore("trip", &mut b.tx);
+        b.sync();
+        a.app = App::with(a.app.prefs);
+        a.restart();
+        a.sync();
+        assert!(a.doc("books").is_none());
+        assert!(a.doc("trip").is_some());
+        assert!(a.doc("mortgage").is_none());
     }
 
     #[test]

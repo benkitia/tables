@@ -101,6 +101,8 @@ pub struct App {
     save_at: Option<f64>,
     /// The ids of the tables those edits are in.
     unsaved: Vec<String>,
+    /// A deletion must reach the recovery list before it leaves the live list.
+    trash_pending: bool,
     pub save_failed: bool,
     /// Storage was unavailable at launch. Do not seed or replace a library.
     pub(crate) opening: bool,
@@ -181,6 +183,7 @@ impl App {
             updates: Default::default(),
             save_at: None,
             unsaved: Vec::new(),
+            trash_pending: false,
             save_failed: opening,
             opening,
         };
@@ -294,7 +297,7 @@ impl App {
     }
 
     pub fn undo(&mut self, tx: &mut Tx, redo: bool) {
-        if !redo && let Some(id) = self.undeletes.pop() {
+        if !redo && let Some(id) = self.undeletes.last().cloned() {
             self.showing_deleted = false;
             self.restore(&id, tx);
             return;
@@ -387,6 +390,12 @@ impl App {
             }
             #[cfg(not(target_arch = "wasm32"))]
             self.load_link();
+        }
+        if self.trash_pending {
+            self.save_trash();
+            if self.trash_pending {
+                return;
+            }
         }
         // Prefs can hold a failed write in memory. Only mark the batch saved
         // once the table contents and the list needed to reopen them are on disk.
@@ -507,8 +516,24 @@ impl App {
         if let Some(i) = self.docs.iter().position(|d| d.id == id) {
             self.remove_doc(i, tx);
             self.undeletes.push(id.into());
+            #[cfg(target_arch = "wasm32")]
+            tx.set_confirm_leave(self.save_failed);
             #[cfg(not(target_arch = "wasm32"))]
             self.tables_saved();
+        }
+    }
+
+    fn save_trash(&mut self) {
+        self.trash_pending = !store::save_deleted(&mut self.prefs, &self.deleted);
+        self.save_failed |= self.trash_pending;
+    }
+
+    /// A replacement table or an incoming edit needs the same retry as a local edit.
+    fn save_doc(&mut self, i: usize) {
+        let doc = &self.docs[i];
+        if self.save_failed || !store::save(&mut self.prefs, doc) {
+            self.unsaved.push(doc.id.clone());
+            self.save_failed = true;
         }
     }
 
@@ -517,12 +542,14 @@ impl App {
         let was_open = i == self.open;
         let doc = self.docs.remove(i);
         self.deleted.insert(0, Deleted { doc, at: now_ms() });
-        store::save_deleted(&mut self.prefs, &self.deleted);
+        self.save_trash();
         if self.docs.is_empty() {
             self.add_doc("", Sheet::default());
-            store::save(&mut self.prefs, &self.docs[0]);
+            self.save_doc(0);
         }
-        store::save_ids(&mut self.prefs, &self.docs);
+        if !self.save_failed {
+            self.save_failed = !store::save_ids(&mut self.prefs, &self.docs);
+        }
         if was_open {
             self.show(i.min(self.docs.len() - 1));
             tx.scroll_to_instant(grid::SCROLLER, 0.0, 0.0);
@@ -550,14 +577,9 @@ impl App {
             .position(|d| d.modified < doc.modified)
             .unwrap_or(self.docs.len());
         self.docs.insert(i, doc);
-        // Keep the on-disk recovery entry until the live list includes the
-        // table. On restart load_deleted also ignores already-live ids.
-        self.save_failed = !store::save_ids(&mut self.prefs, &self.docs);
-        if !self.save_failed {
-            store::save_deleted(&mut self.prefs, &self.deleted);
-            #[cfg(not(target_arch = "wasm32"))]
-            self.tables_saved();
-        }
+        self.save_restore();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tables_saved();
         #[cfg(target_arch = "wasm32")]
         tx.set_confirm_leave(self.save_failed);
         self.show(i);
@@ -566,17 +588,39 @@ impl App {
         tx.instant();
     }
 
+    // Keep the on-disk recovery entry until the live list includes the
+    // table. On restart load_deleted also ignores already-live ids.
+    fn save_restore(&mut self) {
+        if self.save_failed {
+            return;
+        }
+        self.save_failed = !store::save_ids(&mut self.prefs, &self.docs);
+        if !self.save_failed {
+            self.save_trash();
+        }
+    }
+
     /// Deletes a deleted table for good.
     pub fn purge(&mut self, id: &str, tx: &mut Tx) {
         self.settle(tx);
-        if self.save_failed || !self.deleted.iter().any(|d| d.doc.id == id) {
+        if !self.deleted.iter().any(|d| d.doc.id == id) {
+            return;
+        }
+        if self.save_failed && !(self.trash_pending && store::already_deleted(&mut self.prefs, id))
+        {
             return;
         }
         self.swipe.close();
+        if !store::remove(&mut self.prefs, id) {
+            self.save_failed = true;
+            return;
+        }
         self.undeletes.retain(|u| u != id);
         self.deleted.retain(|d| d.doc.id != id);
-        store::remove(&mut self.prefs, id);
-        store::save_deleted(&mut self.prefs, &self.deleted);
+        self.save_trash();
+        if self.save_failed && !self.trash_pending {
+            self.save();
+        }
         if self.deleted.is_empty() {
             self.showing_deleted = false;
         }
@@ -599,15 +643,14 @@ impl App {
         let (title, modified) = (saved.title.clone(), saved.modified);
         let sheet = saved.sheet();
         let Some(i) = self.docs.iter().position(|d| d.id == id) else {
+            self.docs.push(Doc::new(id.into(), title, modified, sheet));
+            self.save_doc(self.docs.len() - 1);
             // An edit elsewhere outlives deleting it here.
             if self.deleted.iter().any(|d| d.doc.id == id) {
                 self.deleted.retain(|d| d.doc.id != id);
                 self.undeletes.retain(|u| u != id);
-                store::save_deleted(&mut self.prefs, &self.deleted);
+                self.save_restore();
             }
-            let doc = Doc::new(id.into(), title, modified, sheet);
-            store::save(&mut self.prefs, &doc);
-            self.docs.push(doc);
             return;
         };
         if i == self.open && !self.is_renaming() {
@@ -618,7 +661,7 @@ impl App {
         let old = (doc.title != title).then(|| std::mem::replace(&mut doc.title, title));
         let before = std::mem::replace(&mut doc.sheet, sheet);
         doc.remember(before, old);
-        store::save(&mut self.prefs, doc);
+        self.save_doc(i);
         if i == self.open {
             self.recalc();
             self.band = grid::band(self);
