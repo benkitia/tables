@@ -28,9 +28,9 @@ mod ui_tests;
 mod update;
 
 use app::App;
-use rune::{AppSpec, Titlebar, Tx};
+use rune::{AppSpec, Titlebar};
 #[cfg(not(target_arch = "wasm32"))]
-use rune::{MenuItem, Shortcut};
+use rune::{MenuItem, Shortcut, Tx};
 
 fn spec(init: fn() -> App) -> AppSpec<App> {
     AppSpec {
@@ -50,12 +50,13 @@ fn build(init: fn() -> App) -> rune::App<App> {
     let app = rune::App::new(spec(init))
         .titlebar(Titlebar::new(ui::BAR_H))
         .on_popup_menu(|s: &mut App, request, _| s.menu = Some(request))
-        .on_close(leave)
-        .on_quit(leave);
+        .on_close(App::settle)
+        .on_quit(App::settle);
     #[cfg(not(target_arch = "wasm32"))]
     let app = menus()
         .into_iter()
         .fold(app, rune::App::menu_item)
+        .on_quit_request(quit_requested)
         .on_open_files(|s, paths, tx| {
             for path in paths {
                 s.open_file(path, tx);
@@ -66,11 +67,27 @@ fn build(init: fn() -> App) -> rune::App<App> {
     app
 }
 
-/// Keeps everything typed so far before the window goes.
-fn leave(s: &mut App, tx: &mut Tx) {
+#[cfg(not(target_arch = "wasm32"))]
+fn quit_requested(s: &mut App, tx: &mut Tx) -> rune::QuitResponse {
     s.settle(tx);
-    #[cfg(not(target_arch = "wasm32"))]
-    s.flush();
+    // A final sync can itself fail to persist the agreement. Do it while
+    // the user can still cancel quitting, and only once.
+    let flushed = s.flush();
+    if (s.save_failed || !flushed)
+        && rune::MessageDialog::warning("Tables hasn’t finished saving or syncing")
+            .detail(
+                "Keep Tables open to retry. Quitting now may lose edits or repeat a deletion \
+                 when you sync again.",
+            )
+            .button(rune::MessageButton::default_action("Keep Editing"))
+            .button(rune::MessageButton::destructive("Quit Anyway"))
+            .show()
+            != Some(1)
+    {
+        tx.cancel_quit();
+        return rune::QuitResponse::Defer;
+    }
+    rune::QuitResponse::Quit
 }
 
 /// The Mac menu bar. Undo, Cut, Copy, Paste and Select All are in the standard Edit menu, which

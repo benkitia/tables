@@ -35,6 +35,11 @@ pub struct Link {
     /// Why the folder can't be used right now.
     pub trouble: Option<String>,
     synced: Synced,
+    pub unsaved: bool,
+    /// Opening a picker supersedes older dialogs. Only a confirmed choice
+    /// supersedes a folder the worker is already checking.
+    picker: u64,
+    choice: u64,
     worker: Option<Sender<Msg>>,
 }
 
@@ -42,7 +47,7 @@ enum Msg {
     /// The tables as saved, after any change to them. `None` when there is no folder.
     Saved(Option<Snapshot>),
     /// Keep tables in this folder, or a new one inside it.
-    Choose(PathBuf),
+    Choose(PathBuf, u64),
     /// Write what can be written now.
     Flush(Sender<Synced>),
     /// Changes the app accepted, and whether that was all of them.
@@ -54,8 +59,8 @@ pub struct Snapshot {
     pub dir: PathBuf,
     synced: Synced,
     tables: BTreeMap<String, String>,
-    /// Computed on the worker, once per saved snapshot even when a change waits.
-    hashes: std::cell::OnceCell<Synced>,
+    /// Reuse a hash (or failed parse) while the table's saved bytes are unchanged.
+    hashes: std::cell::RefCell<BTreeMap<String, Option<u64>>>,
 }
 
 /// What a round of comparing asks of the app.
@@ -164,12 +169,7 @@ impl Syncer {
 
         let mut changes = Vec::new();
         let mut gone = Vec::new();
-        let hashes = snap.hashes.get_or_init(|| {
-            snap.tables
-                .iter()
-                .filter_map(|(id, json)| Some((id.clone(), hash(&Saved::parse(json)?))))
-                .collect()
-        });
+        let mut hashes = snap.hashes.borrow_mut();
         let ids: BTreeSet<&String> = (snap.tables.keys())
             .chain(self.files.keys())
             .chain(self.synced.keys())
@@ -181,7 +181,13 @@ impl Syncer {
                 None => None,
             };
             let had = snap.tables.get(&id);
-            let a = hashes.get(&id).copied();
+            let a = had.and_then(|json| {
+                hashes.get(&id).copied().unwrap_or_else(|| {
+                    let result = Saved::parse(json).map(|s| hash(&s));
+                    hashes.insert(id.clone(), result);
+                    result
+                })
+            });
             if had.is_some() && a.is_none() {
                 continue;
             }
@@ -197,27 +203,24 @@ impl Syncer {
             // Something changed on one side is newer than something deleted on the other.
             let ours = b == base || (b.is_none() && a != base);
             let theirs = a == base || (a.is_none() && b != base);
-            let had = had.cloned();
-            let there = there.map(|(_, saved)| saved.clone());
-            match (a, there) {
-                (Some(_), _) if ours => self.write(&snap.dir, &id, had.as_deref(), a)?,
-                (None, _) if ours => gone.push(id),
-                (_, Some(there)) if theirs => changes.push(Change {
-                    id,
-                    had,
-                    to: To::Take(there),
-                }),
-                (_, None) => changes.push(Change {
-                    id,
-                    had,
-                    to: To::Remove,
-                }),
-                (_, Some(there)) => changes.push(Change {
-                    id,
-                    had,
-                    to: To::KeepBoth(there),
-                }),
+            if ours {
+                if let (Some(json), Some(h)) = (had, a) {
+                    self.write(&snap.dir, &id, json, h)?;
+                } else {
+                    gone.push(id);
+                }
+                continue;
             }
+            let to = match there {
+                Some((_, saved)) if theirs => To::Take(saved.clone()),
+                Some((_, saved)) => To::KeepBoth(saved.clone()),
+                None => To::Remove,
+            };
+            changes.push(Change {
+                id,
+                had: had.cloned(),
+                to,
+            });
         }
         // After the writes, so the folder is never empty in between.
         for id in gone {
@@ -313,16 +316,7 @@ impl Syncer {
         Ok(same)
     }
 
-    fn write(
-        &mut self,
-        dir: &Path,
-        id: &str,
-        json: Option<&str>,
-        hash: Option<u64>,
-    ) -> io::Result<()> {
-        let (Some(json), Some(hash)) = (json, hash) else {
-            return Ok(());
-        };
+    fn write(&mut self, dir: &Path, id: &str, json: &str, hash: u64) -> io::Result<()> {
         if !self.unchanged(dir, id)? {
             return Ok(());
         }
@@ -587,20 +581,28 @@ fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
         };
         while let Some(msg) = next {
             match msg {
-                Msg::Saved(new) => {
+                Msg::Saved(mut new) => {
                     let dir = |s: &Option<Snapshot>| s.as_ref().map(|s| s.dir.clone());
                     if dir(&new) != dir(&snap) {
                         let synced = new.as_ref().map(|s| s.synced.clone());
                         syncer = Syncer::new(synced.unwrap_or_default());
+                    } else if let (Some(old), Some(next)) = (&mut snap, &mut new) {
+                        let hashes = old.hashes.get_mut();
+                        hashes.retain(|id, _| old.tables.get(id) == next.tables.get(id));
+                        *next.hashes.get_mut() = std::mem::take(hashes);
                     }
                     snap = new;
                     changed = true;
                 }
-                Msg::Choose(picked) => {
+                Msg::Choose(picked, choice) => {
                     let dir = settle_on(&picked);
-                    app.update(move |app, _| match dir {
-                        Ok(dir) => app.keep_in(Some(dir)),
-                        Err(e) => app.link.trouble = Some(explain(&e).into()),
+                    app.update(move |app, _| {
+                        if app.link.choice == choice {
+                            match dir {
+                                Ok(dir) => app.keep_in(Some(dir)),
+                                Err(e) => app.link.trouble = Some(explain(&e).into()),
+                            }
+                        }
                     });
                 }
                 Msg::Flush(done) => flushed.push(done),
@@ -640,6 +642,9 @@ fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
 impl App {
     /// Tells the worker about the tables as just saved.
     pub fn tables_saved(&self) {
+        if self.save_failed {
+            return;
+        }
         if let Some(worker) = &self.link.worker {
             worker.send(Msg::Saved(self.snapshot())).ok();
         }
@@ -655,30 +660,45 @@ impl App {
     }
 
     /// Waits, briefly, for edits to reach the folder before quitting.
-    pub fn flush(&mut self) {
+    pub fn flush(&mut self) -> bool {
         if let (Some(worker), Some(_)) = (&self.link.worker, &self.link.dir) {
             let (done, wait) = channel();
-            if worker.send(Msg::Flush(done)).is_ok()
-                && let Ok(synced) = wait.recv_timeout(FLUSH)
-            {
-                // Remember outgoing deletions before quitting. Otherwise a
-                // restore on another Mac looks like the old, deleted table.
-                self.save_synced(synced);
+            if worker.send(Msg::Flush(done)).is_err() {
+                return false;
             }
+            let Ok(synced) = wait.recv_timeout(FLUSH) else {
+                return false;
+            };
+            // Remember outgoing deletions before quitting. Otherwise a
+            // restore on another Mac looks like the old, deleted table.
+            self.save_synced(synced);
         }
+        true
     }
 
     fn save_synced(&mut self, synced: Synced) {
-        if synced != self.link.synced {
+        if self.link.unsaved || synced != self.link.synced {
             self.link.synced = synced;
-            store::save_link(&mut self.prefs, self.link.dir.as_deref(), &self.link.synced);
+            self.save_link();
         }
+    }
+
+    pub fn save_link(&mut self) {
+        self.link.unsaved =
+            !store::save_link(&mut self.prefs, self.link.dir.as_deref(), &self.link.synced);
+        self.save_failed |= self.link.unsaved;
     }
 
     /// Keeps tables in step with `dir`, or only on this computer. Files in a folder it leaves
     /// stay there for other computers that use it.
     pub fn keep_in(&mut self, dir: Option<PathBuf>) {
         self.link.trouble = None;
+        if self.opening {
+            // Even "On My Mac" can be a change while the old folder is unknown.
+            self.link.dir = dir;
+            self.link.unsaved = true;
+            return;
+        }
         if dir == self.link.dir {
             return;
         }
@@ -692,12 +712,23 @@ impl App {
             .map(|d| (d.id.clone(), hash(&Saved::of(d))))
             .collect();
         self.link.dir = dir;
-        store::save_link(&mut self.prefs, self.link.dir.as_deref(), &self.link.synced);
-        self.tables_saved();
+        self.save_link();
+        if self.save_failed {
+            // Stop watching the previous folder even if the new snapshot must wait.
+            if let Some(worker) = &self.link.worker {
+                worker.send(Msg::Saved(None)).ok();
+            }
+        } else {
+            self.tables_saved();
+        }
     }
 
     pub fn load_link(&mut self) {
+        let pending = self.link.unsaved.then(|| self.link.dir.take());
         (self.link.dir, self.link.synced) = store::load_link(&self.prefs);
+        if let Some(dir) = pending {
+            self.keep_in(dir);
+        }
     }
 
     /// Takes in what changed in the folder. Returns what it made of each table, and whether that
@@ -705,6 +736,9 @@ impl App {
     pub fn absorb(&mut self, work: Work, tx: &mut Tx) -> (Vec<(String, Option<u64>)>, bool) {
         if self.link.dir.as_ref() != Some(&work.dir) {
             return (Vec::new(), true);
+        }
+        if self.save_failed && !work.changes.is_empty() {
+            return (Vec::new(), false);
         }
         let mut done = Vec::new();
         let total = work.changes.len();
@@ -796,6 +830,12 @@ impl App {
 
     pub fn pick_place(&mut self, id: &str, tx: &mut Tx) {
         self.settle(tx);
+        if id != "show-folder" {
+            self.link.picker += 1;
+            if id != "folder" {
+                self.link.choice = self.link.picker;
+            }
+        }
         match id {
             "local" => self.keep_in(None),
             "folder" => {
@@ -804,8 +844,12 @@ impl App {
                     confirm_label: Some("Keep Tables Here".into()),
                     ..Default::default()
                 };
-                tx.open_folder(options, |s: &mut Self, picked, _| {
-                    if let Ok(Some(dir)) = picked {
+                let picker = self.link.picker;
+                tx.open_folder(options, move |s: &mut Self, picked, _| {
+                    if s.link.picker == picker
+                        && let Ok(Some(dir)) = picked
+                    {
+                        s.link.choice = picker;
                         s.choose(dir);
                     }
                 });
@@ -832,7 +876,7 @@ impl App {
 
     fn choose(&self, dir: PathBuf) {
         if let Some(worker) = &self.link.worker {
-            worker.send(Msg::Choose(dir)).ok();
+            worker.send(Msg::Choose(dir, self.link.choice)).ok();
         }
     }
 }

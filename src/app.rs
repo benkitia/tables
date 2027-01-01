@@ -17,6 +17,8 @@ use crate::swipe::Swipe;
 pub const APP_ID: &str = "app.tables";
 /// Seconds of quiet after an edit before it's written.
 const SAVE_AFTER: f64 = 0.4;
+/// Keep a storage outage from causing a write on every frame.
+const RETRY_AFTER: f64 = 10.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Popover {
@@ -87,6 +89,9 @@ pub struct App {
     pub prefs: Prefs,
     #[cfg(not(target_arch = "wasm32"))]
     pub link: crate::sync::Link,
+    /// File path to table id, content hash and whether Finder opened it, until saved.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pending_imports: std::collections::BTreeMap<String, (String, u64, bool)>,
     #[cfg(unix)]
     pub connect: crate::connect::Connect,
     #[cfg(unix)]
@@ -95,6 +100,9 @@ pub struct App {
     save_at: Option<f64>,
     /// The ids of the tables those edits are in.
     unsaved: Vec<String>,
+    pub save_failed: bool,
+    /// Storage was unavailable at launch. Do not seed or replace a library.
+    pub(crate) opening: bool,
 }
 
 pub fn now_ms() -> i64 {
@@ -116,17 +124,27 @@ impl App {
     }
 
     pub fn with(mut prefs: Prefs) -> Self {
+        let opening = !store::ready(&mut prefs);
         let saved = store::load(&prefs);
-        let deleted = store::load_deleted(&mut prefs, now_ms());
-        let fresh = saved.is_none();
-        let mut docs = saved.unwrap_or_else(|| samples::all(now_ms()));
+        let deleted = if opening {
+            Vec::new()
+        } else {
+            store::load_deleted(&mut prefs, now_ms())
+        };
+        let fresh = !opening && saved.is_none();
+        let mut docs = if fresh {
+            samples::all(now_ms())
+        } else {
+            saved.unwrap_or_default()
+        };
         if docs.is_empty() {
-            docs.push(Doc::new(
-                "first".into(),
-                String::new(),
-                now_ms(),
-                Sheet::default(),
-            ));
+            let now = now_ms();
+            let id = if opening {
+                format!("offline-{now}")
+            } else {
+                "first".into()
+            };
+            docs.push(Doc::new(id, String::new(), now, Sheet::default()));
         }
         docs.sort_by_key(|d| std::cmp::Reverse(d.modified));
         let mut app = Self {
@@ -153,18 +171,20 @@ impl App {
             prefs,
             #[cfg(not(target_arch = "wasm32"))]
             link: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_imports: Default::default(),
             #[cfg(unix)]
             connect: Default::default(),
             #[cfg(unix)]
             updates: Default::default(),
             save_at: None,
             unsaved: Vec::new(),
+            save_failed: opening,
+            opening,
         };
         if fresh {
-            for doc in &app.docs {
-                store::save(&mut app.prefs, doc);
-            }
-            store::save_ids(&mut app.prefs, &app.docs);
+            app.unsaved = app.docs.iter().map(|d| d.id.clone()).collect();
+            app.save();
         }
         #[cfg(not(target_arch = "wasm32"))]
         app.load_link();
@@ -261,6 +281,8 @@ impl App {
         let due = tx.clock() + SAVE_AFTER;
         self.save_at = Some(due);
         tx.wake_at(due);
+        #[cfg(target_arch = "wasm32")]
+        tx.set_confirm_leave(true);
     }
 
     pub fn undo(&mut self, tx: &mut Tx, redo: bool) {
@@ -293,25 +315,99 @@ impl App {
 
     /// Writes unsaved edits once they are due. Runs every frame.
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
-        match self.save_at {
-            Some(due) if clock >= due => self.save(),
-            Some(due) => tx.wake_at(due),
-            None => {}
+        let failed = self.save_failed;
+        if self.save_at.is_some_and(|due| clock >= due) {
+            self.save();
         }
-        self.poll_swipe(clock, tx)
+        #[cfg(target_arch = "wasm32")]
+        tx.set_confirm_leave(
+            self.save_failed
+                || !self.unsaved.is_empty()
+                || self.is_renaming()
+                || self
+                    .editing
+                    .as_ref()
+                    .is_some_and(|e| self.input.text != self.sheet().input(e.pos)),
+        );
+        if self.save_failed && self.save_at.is_none() {
+            self.save_at = Some(clock + RETRY_AFTER);
+        }
+        if let Some(due) = self.save_at {
+            tx.wake_at(due);
+        }
+        self.poll_swipe(clock, tx) || failed != self.save_failed
     }
 
     pub fn save(&mut self) {
-        if self.save_at.take().is_some() {
-            for id in std::mem::take(&mut self.unsaved) {
-                if let Some(doc) = self.docs.iter().find(|d| d.id == id) {
-                    store::save(&mut self.prefs, doc);
-                }
-            }
-            store::save_ids(&mut self.prefs, &self.docs);
-            #[cfg(not(target_arch = "wasm32"))]
-            self.tables_saved();
+        if self.unsaved.is_empty() && !self.save_failed {
+            return;
         }
+        self.save_at = None;
+        if self.opening {
+            if !store::ready(&mut self.prefs) {
+                return;
+            }
+            self.opening = false;
+            self.deleted = store::load_deleted(&mut self.prefs, now_ms());
+            let mut saved = store::load(&self.prefs).unwrap_or_default();
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.pending_imports.is_empty() {
+                // Keep offline edits, but let Finder return to the original live table.
+                let imports = store::load_imports(&self.prefs);
+                self.pending_imports.retain(|path, (_, hash, reopen)| {
+                    !*reopen
+                        || !imports.get(path).is_some_and(|(id, old)| {
+                            *old == *hash && saved.iter().any(|d| &d.id == id)
+                        })
+                });
+            }
+            saved.sort_by_key(|d| std::cmp::Reverse(d.modified));
+            if !saved.is_empty()
+                && self.unsaved.is_empty()
+                && self.editing.is_none()
+                && self.title.text.trim() == self.doc().title
+            {
+                self.docs = saved;
+                self.show(0);
+            } else {
+                self.unsaved = self.docs.iter().map(|d| d.id.clone()).collect();
+                self.docs.extend(saved);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            self.load_link();
+        }
+        // Prefs can hold a failed write in memory. Only mark the batch saved
+        // once the table contents and the list needed to reopen them are on disk.
+        self.save_failed = !store::save_edits(&mut self.prefs, &self.docs, &self.unsaved);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.save_failed && !self.pending_imports.is_empty() {
+            let mut imports = store::load_imports(&self.prefs);
+            for (path, (id, hash, _)) in &self.pending_imports {
+                imports.insert(path.clone(), (id.clone(), *hash));
+            }
+            let deleted = self.deleted.iter().map(|d| &d.doc);
+            let kept: std::collections::HashSet<_> = self
+                .docs
+                .iter()
+                .chain(deleted)
+                .map(|d| d.id.as_str())
+                .collect();
+            imports.retain(|_, (id, _)| kept.contains(id.as_str()));
+            self.save_failed = !store::save_imports(&mut self.prefs, &imports);
+            if !self.save_failed {
+                self.pending_imports.clear();
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.save_failed && self.link.unsaved {
+            self.save_link();
+        }
+        if self.save_failed {
+            return;
+        }
+        self.unsaved.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tables_saved();
     }
 
     /// Leaves whatever is being edited, keeping it.
@@ -319,14 +415,22 @@ impl App {
         self.commit(tx);
         self.rename(tx);
         self.save();
+        #[cfg(target_arch = "wasm32")]
+        tx.set_confirm_leave(self.save_failed);
     }
 
     pub fn select_doc(&mut self, id: &str, tx: &mut Tx) {
+        if self.doc().id != id {
+            self.settle(tx);
+        }
+        self.show_selected_doc(id, tx);
+    }
+
+    pub(crate) fn show_selected_doc(&mut self, id: &str, tx: &mut Tx) {
         self.swipe.close();
         if self.doc().id == id {
             return;
         }
-        self.settle(tx);
         if let Some(i) = self.docs.iter().position(|d| d.id == id) {
             self.show(i);
             tx.scroll_to_instant(grid::SCROLLER, 0.0, 0.0);
@@ -336,8 +440,13 @@ impl App {
     }
 
     pub fn new_doc(&mut self, title: &str, sheet: Sheet, tx: &mut Tx) {
-        self.swipe.close();
         self.settle(tx);
+        self.show_new_doc(title, sheet, tx);
+    }
+
+    /// Opens a new table after the previous one has been settled.
+    pub(crate) fn show_new_doc(&mut self, title: &str, sheet: Sheet, tx: &mut Tx) {
+        self.swipe.close();
         self.search.clear();
         self.showing_deleted = false;
         self.add_doc(title, sheet);
@@ -354,7 +463,11 @@ impl App {
         // Recently deleted tables still own their storage keys.
         let mut next = now;
         let id = loop {
-            let id = next.to_string();
+            let id = if self.opening {
+                format!("offline-{next}")
+            } else {
+                next.to_string()
+            };
             if !self.docs.iter().any(|d| d.id == id) && !self.deleted.iter().any(|d| d.doc.id == id)
             {
                 break id;
@@ -376,6 +489,9 @@ impl App {
     pub fn delete_doc(&mut self, id: &str, tx: &mut Tx) {
         self.swipe.close();
         self.settle(tx);
+        if self.save_failed {
+            return;
+        }
         if let Some(i) = self.docs.iter().position(|d| d.id == id) {
             self.remove_doc(i, tx);
             self.undeletes.push(id.into());
@@ -410,9 +526,11 @@ impl App {
         };
         self.swipe.close();
         self.settle(tx);
+        if self.save_failed {
+            return;
+        }
         self.undeletes.retain(|u| u != id);
         let doc = self.deleted.remove(k).doc;
-        store::save_deleted(&mut self.prefs, &self.deleted);
         if self.deleted.is_empty() {
             self.showing_deleted = false;
         }
@@ -420,9 +538,16 @@ impl App {
             .position(|d| d.modified < doc.modified)
             .unwrap_or(self.docs.len());
         self.docs.insert(i, doc);
-        store::save_ids(&mut self.prefs, &self.docs);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.tables_saved();
+        // Keep the on-disk recovery entry until the live list includes the
+        // table. On restart load_deleted also ignores already-live ids.
+        self.save_failed = !store::save_ids(&mut self.prefs, &self.docs);
+        if !self.save_failed {
+            store::save_deleted(&mut self.prefs, &self.deleted);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.tables_saved();
+        }
+        #[cfg(target_arch = "wasm32")]
+        tx.set_confirm_leave(self.save_failed);
         self.show(i);
         tx.scroll_to_instant(grid::SCROLLER, 0.0, 0.0);
         tx.blur();
@@ -430,8 +555,9 @@ impl App {
     }
 
     /// Deletes a deleted table for good.
-    pub fn purge(&mut self, id: &str, _: &mut Tx) {
-        if !self.deleted.iter().any(|d| d.doc.id == id) {
+    pub fn purge(&mut self, id: &str, tx: &mut Tx) {
+        self.settle(tx);
+        if self.save_failed || !self.deleted.iter().any(|d| d.doc.id == id) {
             return;
         }
         self.swipe.close();
@@ -451,7 +577,6 @@ impl App {
     }
 
     /// Whether the title field holds a name still being typed.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn is_renaming(&self) -> bool {
         self.title.text.trim() != self.doc().title
     }

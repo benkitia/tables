@@ -103,7 +103,11 @@ impl Updates {
         std::thread::spawn(move || {
             let done = replace(&version);
             handle.update(move |app, tx: &mut Tx| match done {
-                Ok(()) => tx.relaunch(),
+                Ok(()) => {
+                    app.updates.installing = false;
+                    app.updates.available = None;
+                    tx.request_relaunch();
+                }
                 Err(why) => {
                     app.updates.installing = false;
                     MessageDialog::new("Couldn’t update Tables")
