@@ -652,6 +652,9 @@ fn recently_deleted_keeps_tables_to_recover_or_delete_for_good() {
     assert!(w.rt.state.swipe.is_open("trip") && listed(&w).len() == 2);
     w.click("Recover-trip");
     assert_eq!(listed(&w), ["books"]);
+    // A delayed confirmation from before recovery must not erase the live table.
+    w.rt.update(|app, tx| app.purge("trip", tx));
+    assert!(w.rt.state.prefs.get::<String>("table.trip").is_some());
     w.press(Key::Escape, Mods::NONE);
     assert!(w.rt.find("table-budget").is_some());
     let ids: Vec<&str> = w.rt.state.docs.iter().map(|d| d.id.as_str()).collect();

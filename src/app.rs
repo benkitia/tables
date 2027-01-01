@@ -351,12 +351,17 @@ impl App {
     /// Puts a new table at the top of the list, leaving the open one on screen.
     pub fn add_doc(&mut self, title: &str, sheet: Sheet) {
         let now = now_ms();
-        let mut id = now;
-        while self.docs.iter().any(|d| d.id == id.to_string()) {
-            id += 1;
-        }
-        self.docs
-            .insert(0, Doc::new(id.to_string(), title.into(), now, sheet));
+        // Recently deleted tables still own their storage keys.
+        let mut next = now;
+        let id = loop {
+            let id = next.to_string();
+            if !self.docs.iter().any(|d| d.id == id) && !self.deleted.iter().any(|d| d.doc.id == id)
+            {
+                break id;
+            }
+            next += 1;
+        };
+        self.docs.insert(0, Doc::new(id, title.into(), now, sheet));
         self.open += 1;
     }
 
@@ -386,12 +391,7 @@ impl App {
         self.deleted.insert(0, Deleted { doc, at: now_ms() });
         store::save_deleted(&mut self.prefs, &self.deleted);
         if self.docs.is_empty() {
-            self.docs.push(Doc::new(
-                now_ms().to_string(),
-                String::new(),
-                now_ms(),
-                Sheet::default(),
-            ));
+            self.add_doc("", Sheet::default());
             store::save(&mut self.prefs, &self.docs[0]);
         }
         store::save_ids(&mut self.prefs, &self.docs);
@@ -431,6 +431,9 @@ impl App {
 
     /// Deletes a deleted table for good.
     pub fn purge(&mut self, id: &str, _: &mut Tx) {
+        if !self.deleted.iter().any(|d| d.doc.id == id) {
+            return;
+        }
         self.swipe.close();
         self.undeletes.retain(|u| u != id);
         self.deleted.retain(|d| d.doc.id != id);
