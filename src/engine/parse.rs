@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use super::refs::{Axis, Corner, MAX_ROWS, Reference, Splice, col_index};
+use super::refs::{Axis, Corner, MAX_ROWS, Rect, Reference, Splice, col_index};
 use super::value::ErrorKind;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,15 +59,25 @@ pub enum Expr {
 }
 
 impl Expr {
-    pub fn each_ref(&self, f: &mut impl FnMut(&Reference)) {
+    pub fn collect_reads(&self, reads: &mut Vec<Rect>) {
         match self {
-            Expr::Ref(r) => f(r),
-            Expr::Neg(a) | Expr::Plus(a) | Expr::Percent(a) => a.each_ref(f),
+            Expr::Ref(r) => reads.push(r.rect()),
+            Expr::Neg(a) | Expr::Plus(a) | Expr::Percent(a) => a.collect_reads(reads),
             Expr::Binary(_, a, b) => {
-                a.each_ref(f);
-                b.each_ref(f);
+                a.collect_reads(reads);
+                b.collect_reads(reads);
             }
-            Expr::Call(_, args) => args.iter().for_each(|a| a.each_ref(f)),
+            Expr::Call(name, args) => {
+                if matches!(name.as_str(), "SUMIF" | "AVERAGEIF")
+                    && let [Expr::Ref(r), test, Expr::Ref(target)] = args.as_slice()
+                {
+                    reads.push(r.rect());
+                    test.collect_reads(reads);
+                    reads.push(target.rect().sized_like(r.rect()));
+                } else {
+                    args.iter().for_each(|a| a.collect_reads(reads));
+                }
+            }
             _ => {}
         }
     }

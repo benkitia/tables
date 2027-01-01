@@ -3,10 +3,10 @@
 use std::cmp::Ordering;
 
 use super::date;
-use super::eval::{Arg, Env, Res};
+use super::eval::{Arg, Env, Res, Sum};
 use super::parse::Expr;
 use super::refs::{Pos, Rect};
-use super::value::{ErrorKind, Format, Value, display, grouped, round_half_up};
+use super::value::{ErrorKind, Format, Value, display, grouped, round_half_up, rounding_noise};
 
 pub struct Function {
     pub name: &'static str,
@@ -323,8 +323,11 @@ impl Args<'_, '_> {
         Ok(pairs)
     }
 
-    fn matches_at(&self, pairs: &[(Rect, Criterion)], base: Pos, p: Pos) -> bool {
+    fn matches_at(&self, pairs: &[(Rect, Criterion)], base: Pos, p: Pos, v: &Value) -> bool {
         pairs.iter().all(|(r, c)| {
+            if r.min == base {
+                return c.matches(v);
+            }
             let at = Pos::new(
                 r.min.col + (p.col - base.col),
                 r.min.row + (p.row - base.row),
@@ -341,7 +344,7 @@ impl Args<'_, '_> {
             return Ok(self
                 .env
                 .filled(r)
-                .filter(|(p, v)| c.matches(v) && self.matches_at(&pairs, r.min, *p))
+                .filter(|(p, v)| c.matches(v) && self.matches_at(&pairs, r.min, *p, v))
                 .count());
         }
         // Every blank matches, including those beyond the last used cell. Subtract
@@ -362,31 +365,102 @@ impl Args<'_, '_> {
         Ok(total - misses.len())
     }
 
-    /// Only filled cells in the target can contribute a number or an error.
+    /// The numbers in the target at the offsets that match.
     fn matched_nums(&self, target: Rect, from: usize) -> Res<Vec<f64>> {
-        let pairs = self.criteria(from)?;
-        let shape = pairs[0].0;
-        let end = Pos::new(
-            target.min.col + shape.cols() - 1,
-            target.min.row + shape.rows() - 1,
-        );
+        let mut pairs = self.criteria(from)?;
         // SUMIF and AVERAGEIF use the target's top left as an anchor. The multi-
         // criterion functions require all ranges to be the same size.
-        if from != 0 && target.max != end {
+        let range = target.sized_like(pairs[0].0);
+        if from != 0 && target != range {
             return Err(BAD);
         }
-        let mut out = Vec::new();
-        for (p, v) in self.env.filled(Rect::new(target.min, end)) {
-            if !self.matches_at(&pairs, target.min, p) {
-                continue;
+        let number = |v: &Value| match v {
+            Value::Num(n) => Some(Ok(*n)),
+            Value::Err(e) => Some(Err(*e)),
+            _ => None,
+        };
+        if let Some(i) = pairs.iter().position(|(_, c)| !c.matches(&Value::Empty)) {
+            let (r, c) = pairs.swap_remove(i);
+            let mut nums = Vec::new();
+            for col in 0..r.cols() {
+                // Walk both columns in order. Seek across long gaps, but
+                // don't restart a tree search for every other row.
+                const SEEK_GAP: u32 = 16;
+                let column = |area: Rect, offset, last| {
+                    let x = area.min.col + col;
+                    self.env.values.range(
+                        Pos::new(x, area.min.row + offset)..=Pos::new(x, area.min.row + last),
+                    )
+                };
+                let end = r.rows() - 1;
+                let mut amounts = column(range, 0, end).peekable();
+                let Some((first, _)) = amounts.peek() else {
+                    continue;
+                };
+                let Some((last, _)) = column(range, 0, end).next_back() else {
+                    continue;
+                };
+                let start = first.row - range.min.row;
+                let stop = last.row - range.min.row;
+                // Cheap numeric checks can avoid walking a dense target.
+                // Only compare text or run wildcards once the rows line up.
+                let test_first = r == range
+                    || (matches!(c.want, Value::Num(_))
+                        && column(range, start, stop)
+                            .zip(column(r, start, stop))
+                            .nth(((stop - start) / SEEK_GAP) as usize)
+                            .is_some());
+                let matches = |offset| {
+                    column(r, offset, stop)
+                        .filter(|(_, cell)| !test_first || c.matches(&cell.value))
+                };
+                let mut candidates = matches(start);
+                while let Some((&p, cell)) = candidates.next() {
+                    let value = if r == range {
+                        &cell.value
+                    } else {
+                        let offset = p.row - r.min.row;
+                        let row = range.min.row + offset;
+                        while let Some((at, _)) = amounts.next_if(|(at, _)| at.row < row) {
+                            if row - at.row > SEEK_GAP {
+                                amounts = column(range, offset, end).peekable();
+                                break;
+                            }
+                        }
+                        let Some(&(at, amount)) = amounts.peek() else {
+                            break;
+                        };
+                        if at.row > row {
+                            if at.row - row > SEEK_GAP {
+                                candidates = matches(at.row - range.min.row);
+                            }
+                            continue;
+                        }
+                        amounts.next();
+                        &amount.value
+                    };
+                    if (test_first || c.matches(&cell.value))
+                        && self.matches_at(&pairs, r.min, p, &cell.value)
+                        && let Some(n) = number(value)
+                    {
+                        nums.push(n?);
+                    }
+                }
             }
-            match v {
-                Value::Num(n) => out.push(*n),
-                Value::Err(e) => return Err(*e),
-                _ => {}
-            }
+            return Ok(nums);
         }
-        Ok(out)
+        let hits = self
+            .env
+            .filled(range)
+            .filter(|(p, v)| self.matches_at(&pairs, range.min, *p, v))
+            .filter_map(|(p, v)| Some((p, number(v)?)));
+        if range.cols() > 1 {
+            // When all criteria accept blanks, preserve the original row order.
+            let mut hits: Vec<_> = hits.collect();
+            hits.sort_unstable_by_key(|(p, _)| (p.row, p.col));
+            return hits.into_iter().map(|(_, n)| n).collect();
+        }
+        hits.map(|(_, n)| n).collect()
     }
 
     /// The index of a value along a one-dimensional range. `approx` finds the last value not
@@ -471,6 +545,9 @@ impl Criterion {
     }
 
     fn matches(&self, v: &Value) -> bool {
+        if self.op == Ordering3::Eq && matches!(self.want, Value::Num(_)) {
+            return matches!(v, Value::Num(_)) && v.compare(&self.want).is_eq();
+        }
         let same = match (&self.pattern, v) {
             (Some(p), Value::Text(s)) => wildcard(p, &s.to_lowercase().chars().collect::<Vec<_>>()),
             (Some(_), _) => false,
@@ -521,11 +598,19 @@ fn wildcard(p: &[char], s: &[char]) -> bool {
     p[i..].iter().all(|c| *c == '*')
 }
 
+fn sum(ns: &[f64]) -> Sum {
+    let mut sum = Sum::new();
+    for &n in ns {
+        sum.push(n);
+    }
+    sum
+}
+
 fn mean(ns: &[f64]) -> Res<f64> {
     if ns.is_empty() {
         Err(ErrorKind::Div0)
     } else {
-        Ok(ns.iter().sum::<f64>() / ns.len() as f64)
+        Ok(sum(ns).divided_by(ns.len()))
     }
 }
 
@@ -562,8 +647,9 @@ fn sorted(mut ns: Vec<f64>) -> Vec<f64> {
 /// Clears binary noise before a floor or ceiling, so `FLOOR(0.3, 0.1)` is 0.3.
 fn steps(n: f64, step: f64) -> f64 {
     let q = n / step;
-    if (q - q.round()).abs() <= (q.abs() * f64::EPSILON).min(1e-9) {
-        q.round()
+    let whole = q.round();
+    if whole != 0.0 && (q - whole).abs() < 1e-9 && rounding_noise(q, whole) {
+        whole
     } else {
         q
     }
@@ -602,20 +688,22 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
     };
     match name {
         // Totals
-        "SUM" => a.reduce(|x, y| x + y),
         "PRODUCT" => a.reduce(|x, y| x * y),
         "MIN" => a.reduce(f64::min),
         "MAX" => a.reduce(f64::max),
-        "AVERAGE" => {
-            let (mut sum, mut n) = (0.0, 0usize);
+        "SUM" | "AVERAGE" => {
+            let (mut sum, mut n) = (Sum::new(), 0usize);
             a.each_num(0, |v| {
-                sum += v;
+                sum.push(v);
                 n += 1;
             })?;
-            if n == 0 {
-                return Err(ErrorKind::Div0);
+            if name == "SUM" {
+                num(sum.total())
+            } else if n == 0 {
+                Err(ErrorKind::Div0)
+            } else {
+                num(sum.divided_by(n))
             }
-            num(sum / n as f64)
         }
         "COUNT" | "COUNTA" => {
             let keep = |v: &Value| name == "COUNTA" || matches!(v, Value::Num(_));
@@ -738,12 +826,12 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
             }
             .matched_nums(target, 0)?;
             num(if name == "SUMIF" {
-                ns.iter().sum()
+                sum(&ns).total()
             } else {
                 mean(&ns)?
             })
         }
-        "SUMIFS" => num(a.matched_nums(a.range(0)?, 1)?.iter().sum()),
+        "SUMIFS" => num(sum(&a.matched_nums(a.range(0)?, 1)?).total()),
         "AVERAGEIFS" => num(mean(&a.matched_nums(a.range(0)?, 1)?)?),
         "MINIFS" => num(a
             .matched_nums(a.range(0)?, 1)?
