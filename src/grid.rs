@@ -33,7 +33,13 @@ pub struct Band {
 }
 
 fn col_x(sheet: &Sheet, col: u32) -> f32 {
-    (0..col).map(|c| sheet.width(c)).sum()
+    let default = crate::engine::sheet::DEFAULT_COL_WIDTH;
+    col as f32 * default
+        + sheet
+            .widths()
+            .range(..col)
+            .map(|(_, w)| w - default)
+            .sum::<f32>()
 }
 
 fn col_at(sheet: &Sheet, x: f32) -> u32 {
@@ -406,6 +412,74 @@ fn meets(layer: Layer, r: Rect) -> bool {
     r.min.row < layer.rows.1 && r.max.row >= layer.rows.0
 }
 
+/// Find the nearest input in each row, including the first visible column
+/// as a blocker. The cell map is ordered by column, so skip entire gaps.
+fn leading_cells(sheet: &Sheet, first: u32, rows: (u32, u32)) -> Vec<Option<Pos>> {
+    if first == 0 {
+        return Vec::new();
+    }
+    let mut found = vec![None; rows.1.saturating_sub(rows.0) as usize];
+    let mut missing = found.len();
+    let index = |row| (row - rows.0) as usize;
+    let (mut top, mut end) = rows;
+    let mut col = first;
+    while top < end
+        && let Some((&last, _)) = sheet.cells().range(..Pos::new(col, end)).next_back()
+    {
+        if last.row >= end {
+            // The search landed below the band in an earlier column.
+            col = last.col;
+            continue;
+        }
+        // A few heading rows can outnumber the remaining blanks. Probe a
+        // block only when the next column fills much of the rendered band.
+        let start = if last.row >= top
+            && last.col == col
+            && missing * 12 <= found.len()
+            && col > 0
+            && sheet
+                .cells()
+                .range(Pos::new(col - 1, top)..Pos::new(col - 1, end))
+                .nth(found.len() / 4)
+                .is_some()
+        {
+            let start = col.saturating_sub(31);
+            for row in top..end {
+                let slot = &mut found[index(row)];
+                if slot.is_none() {
+                    *slot = (start..=col)
+                        .rev()
+                        .map(|c| Pos::new(c, row))
+                        .find(|p| !sheet.input(*p).is_empty());
+                    missing -= usize::from(slot.is_some());
+                }
+            }
+            start
+        } else {
+            if last.row >= top {
+                for (&p, cell) in sheet.cells().range(Pos::new(last.col, top)..=last) {
+                    if !cell.input.is_empty() && found[index(p.row)].is_none() {
+                        found[index(p.row)] = Some(p);
+                        missing -= 1;
+                    }
+                }
+            }
+            last.col
+        };
+        while top < end && found[index(top)].is_some() {
+            top += 1;
+        }
+        while top < end && found[index(end - 1)].is_some() {
+            end -= 1;
+        }
+        let Some(prev) = start.checked_sub(1) else {
+            break;
+        };
+        col = prev;
+    }
+    found
+}
+
 /// Fills, text, ruling, selection and editor for one layer's rows. The header row and the
 /// scrolling body are each a layer.
 fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
@@ -433,7 +507,7 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
                 );
             }
             if !cell.input.is_empty() && editing != Some(*p) {
-                texts.push(cell_text(app, t, *p, x, y, w));
+                texts.extend(cell_text(app, t, *p, x, y, w, x0));
             }
         }
         x += w;
@@ -453,26 +527,19 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
         out.push(el().absolute(x - hair, y0).size(hair, y1 - y0).fill(t.line));
     }
     // Long text entered left of the view still runs into it.
-    for row in layer.rows.0..layer.rows.1 {
-        let before = sheet
-            .cells()
-            .range(Pos::new(0, row)..Pos::new(cols.0, row))
-            .next_back()
-            .is_some();
-        if before
-            && sheet.input(Pos::new(cols.0, row)).is_empty()
-            && let Some(p) = (0..cols.0)
-                .rev()
-                .map(|c| Pos::new(c, row))
-                .find(|p| !sheet.input(*p).is_empty())
-        {
-            texts.push(cell_text(
+    for p in leading_cells(sheet, cols.0, layer.rows)
+        .into_iter()
+        .flatten()
+    {
+        if p.col < cols.0 && editing != Some(p) {
+            texts.extend(cell_text(
                 app,
                 t,
                 p,
                 col_x(sheet, p.col),
-                layer.y(row),
+                layer.y(p.row),
                 sheet.width(p.col),
+                x0,
             ));
         }
     }
@@ -486,30 +553,38 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
     out
 }
 
-fn cell_text(app: &App, t: &Theme, p: Pos, x: f32, y: f32, w: f32) -> El {
+fn cell_text(app: &App, t: &Theme, p: Pos, x: f32, y: f32, w: f32, left: f32) -> Option<El> {
     let sheet = app.sheet();
     let style = sheet.style(p);
     let computed = app.calc.values().get(&p);
     let value = computed.map_or(&Value::Empty, |c| &c.value);
+    if x < left && matches!(value, Value::Num(_) | Value::Spark(_)) {
+        return None;
+    }
     if let Value::Spark(ns) = value {
         let ink = match (style.color, style.fill) {
             (Some(tint), _) => t.ink(tint),
             (None, Some(_)) => t.text_on(style.fill),
             (None, None) => t.accent,
         };
-        return canvas(spark(ns, w, ink))
-            .key(p.to_string())
-            .label(app.calc.display(sheet, p))
-            .absolute(x, y)
-            .size(w, ROW_H)
-            .inert();
+        return Some(
+            canvas(spark(ns, w, ink))
+                .key(p.to_string())
+                .label(app.calc.display(sheet, p))
+                .absolute(x, y)
+                .size(w, ROW_H)
+                .inert(),
+        );
     }
-    let mut shown = app.calc.display(sheet, p);
     let align = style.align.unwrap_or(match value {
         Value::Num(_) => HAlign::Right,
         Value::Bool(_) | Value::Err(_) => HAlign::Center,
         _ => HAlign::Left,
     });
+    if x < left && align != HAlign::Left {
+        return None;
+    }
+    let mut shown = app.calc.display(sheet, p);
     let need = text_width(&shown, style.bold);
     let room = w - 2.0 * PAD;
     let (mut x, mut w) = (x, w);
@@ -546,6 +621,9 @@ fn cell_text(app: &App, t: &Theme, p: Pos, x: f32, y: f32, w: f32) -> El {
             w += sheet.width(c);
         }
     }
+    if x + w <= left {
+        return None;
+    }
     let ink = match (value, style.color) {
         (Value::Err(_), _) => t.danger,
         (_, Some(tint)) => t.ink(tint),
@@ -565,7 +643,7 @@ fn cell_text(app: &App, t: &Theme, p: Pos, x: f32, y: f32, w: f32) -> El {
         .absolute(x, y)
         .size(w, ROW_H)
         .px(PAD);
-    e.inert()
+    Some(e.inert())
 }
 
 /// A line through `ns` across a cell `w` wide, flat when there is only one.
