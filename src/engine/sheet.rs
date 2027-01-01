@@ -284,14 +284,36 @@ impl Sheet {
     }
 
     pub fn set_width(&mut self, col: u32, width: f32) {
-        Rc::make_mut(&mut self.widths).insert(col, width.clamp(32.0, 800.0).round());
+        if col >= MAX_COLS {
+            return;
+        }
+        let width = width.clamp(32.0, 800.0).round();
+        let widths = Rc::make_mut(&mut self.widths);
+        if width == DEFAULT_COL_WIDTH {
+            widths.remove(&col);
+        } else {
+            widths.insert(col, width);
+        }
     }
 
     /// One past the last column and row that hold anything.
     pub fn used(&self) -> (u32, u32) {
         let cols = self.cells.last_key_value().map_or(0, |(p, _)| p.col + 1);
-        let rows = self.cells.keys().map(|p| p.row + 1).max().unwrap_or(0);
-        (cols, rows)
+        // On a tall sheet, jump to each column's last entry. Scanning every cell
+        // each time a paste grows the sheet by 50 rows makes large imports quadratic.
+        let rows = if self.cells.len() > cols as usize * 64 {
+            (0..cols)
+                .filter_map(|c| {
+                    self.cells
+                        .range(Pos::new(c, 0)..Pos::new(c + 1, 0))
+                        .next_back()
+                        .map(|(p, _)| p.row + 1)
+                })
+                .max()
+        } else {
+            self.cells.keys().map(|p| p.row + 1).max()
+        };
+        (cols, rows.unwrap_or(0))
     }
 
     /// Room to keep going past the last thing entered.
@@ -311,7 +333,9 @@ impl Sheet {
         } else {
             cells.insert(p, cell);
         }
-        if p.col + 1 >= self.cols || p.row + 1 >= self.rows {
+        if (p.col + 1 >= self.cols && self.cols < MAX_COLS)
+            || (p.row + 1 >= self.rows && self.rows < MAX_ROWS)
+        {
             self.grow();
         }
     }
@@ -371,19 +395,36 @@ impl Sheet {
 
     /// Whole-column and whole-row selections cut to the part in use.
     pub fn trim(&self, r: Rect) -> Rect {
-        let (cols, rows) = self.used();
         let mut r = r;
-        if r.min.row == 0 && r.max.row + 1 >= self.rows {
+        let all_rows = r.min.row == 0 && r.max.row + 1 >= self.rows;
+        let all_cols = r.min.col == 0 && r.max.col + 1 >= self.cols;
+        if !all_rows && !all_cols {
+            return r;
+        }
+        let (cols, rows) = self.used();
+        if all_rows {
             r.max.row = rows.max(1) - 1;
         }
-        if r.min.col == 0 && r.max.col + 1 >= self.cols {
+        if all_cols {
             r.max.col = cols.max(1) - 1;
         }
         r
     }
 
-    /// Inserts or deletes whole rows or columns, and every formula follows the cells it named.
-    pub fn splice(&mut self, edit: Splice) {
+    /// Inserts or deletes whole rows or columns. Refuse an insertion that would
+    /// push cells or column widths off the sheet, before changing any formulas.
+    pub fn splice(&mut self, edit: Splice) -> bool {
+        if edit.count > 0 {
+            let (cols, rows) = self.used();
+            let used = if edit.cols {
+                cols.max(self.widths.last_key_value().map_or(0, |(c, _)| c + 1))
+            } else {
+                rows
+            };
+            if i64::from(used.max(edit.at)) + edit.count > i64::from(edit.limit()) {
+                return false;
+            }
+        }
         let old = std::mem::take(Rc::make_mut(&mut self.cells));
         let cells = old
             .into_iter()
@@ -392,7 +433,7 @@ impl Sheet {
                 if c.is_formula() {
                     c.input = parse::splice_input(&c.input, edit).into();
                 }
-                (p.col < MAX_COLS && p.row < MAX_ROWS).then_some((p, c))
+                Some((p, c))
             })
             .collect();
         self.cells = Rc::new(cells);
@@ -413,6 +454,7 @@ impl Sheet {
             self.rows = resize(self.rows, START_ROWS, MAX_ROWS);
         }
         self.grow();
+        true
     }
 
     /// Whether a cell's formula reads down several rows.
@@ -473,9 +515,9 @@ impl Sheet {
         let key = |row: u32| {
             values
                 .get(&Pos::new(col, row))
-                .map_or(Value::Empty, |c| c.value.clone())
+                .map_or(&Value::Empty, |c| &c.value)
         };
-        let mut order: Vec<(u32, Value)> = (region.min.row..=region.max.row)
+        let mut order: Vec<_> = (region.min.row..=region.max.row)
             .map(|r| (r, key(r)))
             .collect();
         order.sort_by(|(_, a), (_, b)| {
@@ -488,16 +530,32 @@ impl Sheet {
                 }
             })
         });
-        let old = self.cells.clone();
-        for (i, (from, _)) in order.iter().enumerate() {
-            let to = region.min.row + i as u32;
-            for col in region.min.col..=region.max.col {
-                let mut cell = old.get(&Pos::new(col, *from)).cloned().unwrap_or_default();
+        if order
+            .iter()
+            .map(|(row, _)| *row)
+            .eq(region.min.row..=region.max.row)
+        {
+            return;
+        }
+        let mut rows = vec![0; order.len()];
+        for (i, (from, _)) in order.into_iter().enumerate() {
+            rows[(from - region.min.row) as usize] = region.min.row + i as u32;
+        }
+        // Move only stored cells. Empty positions follow automatically when the cells
+        // that used to occupy them are lifted out before any are put back.
+        let to = |p: Pos| rows[(p.row - region.min.row) as usize];
+        let cells = Rc::make_mut(&mut self.cells);
+        for col in region.min.col..=region.max.col {
+            let range = Pos::new(col, region.min.row)..=Pos::new(col, region.max.row);
+            let moved: Vec<_> = cells.extract_if(range, |p, _| to(*p) != p.row).collect();
+            for (p, mut cell) in moved {
+                let row = to(p);
                 if cell.is_formula() {
                     cell.input =
-                        parse::shift_input(&cell.input, 0, i64::from(to) - i64::from(*from)).into();
+                        parse::shift_input(&cell.input, 0, i64::from(row) - i64::from(p.row))
+                            .into();
                 }
-                self.put(Pos::new(col, to), cell);
+                cells.insert(Pos::new(col, row), cell);
             }
         }
     }

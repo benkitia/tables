@@ -192,7 +192,7 @@ impl Reference {
         };
         let (lo, hi) = (a.at.min(b.at), a.at.max(b.at));
         let (lo, hi) = match edit.count {
-            n if n >= 0 => (edit.moved(lo)?, edit.moved(hi)?),
+            n if n >= 0 => (edit.moved(lo)?, edit.moved(hi).unwrap_or(edit.limit() - 1)),
             n => {
                 let gone_end = edit.at + n.unsigned_abs() as u32;
                 if lo >= edit.at && hi < gone_end {
@@ -221,7 +221,11 @@ pub struct Splice {
 }
 
 impl Splice {
-    /// Where index `i` lands, or `None` if it was deleted.
+    pub fn limit(&self) -> u32 {
+        if self.cols { MAX_COLS } else { MAX_ROWS }
+    }
+
+    /// Where index `i` lands, or `None` if it was deleted or moved off the sheet.
     pub fn moved(&self, i: u32) -> Option<u32> {
         if i < self.at {
             return Some(i);
@@ -229,7 +233,8 @@ impl Splice {
         if self.count < 0 && i64::from(i) < i64::from(self.at) - self.count {
             return None;
         }
-        Some((i64::from(i) + self.count) as u32)
+        let to = i64::from(i) + self.count;
+        (to < i64::from(self.limit())).then_some(to as u32)
     }
 
     pub fn moved_pos(&self, p: Pos) -> Option<Pos> {

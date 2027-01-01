@@ -430,6 +430,39 @@ fn formulas_follow_inserted_and_deleted_rows() {
 }
 
 #[test]
+fn insertions_do_not_discard_edge_cells() {
+    let mut s = sheet(&[("A1", "=Z100000+SUM(B2:B100000)"), ("ZZ100000", "keep")]);
+    for cols in [true, false] {
+        let edit = Splice {
+            cols,
+            at: 1,
+            count: 1,
+        };
+        assert!(!s.splice(edit));
+        assert_eq!(s.input(pos("ZZ100000")), "keep");
+    }
+    s.clear(rect("ZZ100000"));
+    assert!(s.splice(Splice {
+        cols: false,
+        at: 1,
+        count: 1
+    }));
+    assert_eq!(s.input(pos("A1")), "=#REF!+SUM(B3:B100000)");
+}
+
+#[test]
+fn a_sparse_sort_moves_blanks_and_styles_with_their_rows() {
+    let mut s = sheet(&[("A1", "2"), ("A2", "1"), ("E1", "=A1*2"), ("G1", "stay")]);
+    s.restyle(rect("C2"), |st| st.bold = true);
+    s.sort(rect("A1:F3"), 0, false, calc(&s).values());
+    assert!(s.style(pos("C1")).bold && !s.style(pos("C2")).bold);
+    assert_eq!(s.input(pos("E1")), "");
+    assert_eq!(s.input(pos("E2")), "=A2*2");
+    assert_eq!(s.input(pos("G1")), "stay");
+    assert_eq!(s.cells().len(), 5);
+}
+
+#[test]
 fn sorting_moves_whole_rows_and_leaves_headers_and_totals() {
     let mut s = sheet(&[
         ("A1", "Item"),
@@ -531,4 +564,21 @@ fn column_names_round_trip() {
         assert_eq!(col_name(i), name);
         assert_eq!(refs::col_index(name), Some(i));
     }
+}
+
+#[test]
+fn used_follows_the_last_cell_in_each_direction() {
+    let mut s = Sheet::default();
+    for r in 0..4000 {
+        s.enter(Pos::new(0, r), "1");
+    }
+    s.enter(pos("F8"), "x");
+    s.restyle(rect("C5001"), |st| st.bold = true);
+    assert_eq!(s.used(), (6, 5001));
+    s.restyle(rect("C5001"), |st| st.bold = false);
+    assert_eq!(s.used(), (6, 4000));
+    s.clear(rect("F8"));
+    assert_eq!(s.used(), (1, 4000));
+    s.clear(rect("A1:A4000"));
+    assert_eq!(s.used(), (0, 0));
 }
