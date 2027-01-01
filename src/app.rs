@@ -28,14 +28,13 @@ pub enum Popover {
 }
 
 /// Cells on the clipboard, kept so a paste inside the app carries formulas and styles.
-#[derive(Clone)]
 pub struct Clip {
     /// The text also given to the system clipboard. Another app's copy replaces it there, and
     /// then this no longer applies.
     pub text: String,
     pub doc: String,
     pub rect: Rect,
-    pub cells: Vec<Cell>,
+    pub cells: Vec<(Pos, Cell)>,
     pub cut: bool,
 }
 

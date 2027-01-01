@@ -236,6 +236,30 @@ fn a_copied_formula_follows_its_new_place_and_a_cut_one_does_not() {
 }
 
 #[test]
+fn a_cut_must_fit_and_must_not_erase_new_edits() {
+    let mut w = Window::blank();
+    w.rt.update(|app, tx| {
+        app.change(tx, |s| {
+            s.enter(pos("A1"), "one");
+            s.enter(pos("C1"), "three");
+            s.enter(pos("ZZ1"), "keep");
+        });
+        app.select(pos("A1"), pos("C1"));
+        app.command("cut", tx);
+        let text = app.clip.as_ref().unwrap().text.clone();
+        app.select(pos("ZZ1"), pos("ZZ1"));
+        app.paste(&text, tx);
+        assert_eq!(app.sheet().input(pos("A1")), "one");
+        assert_eq!(app.sheet().input(pos("ZZ1")), "keep");
+        assert!(app.clip.as_ref().is_some_and(|c| c.cut));
+        app.change(tx, |s| s.enter(pos("B1"), "new"));
+        app.select(pos("D1"), pos("D1"));
+        app.paste(&text, tx);
+        assert_eq!(app.sheet().input(pos("B1")), "new");
+    });
+}
+
+#[test]
 fn rows_from_another_app_paste_as_cells() {
     let mut w = Window::blank();
     w.click_cell("B2");
@@ -287,6 +311,13 @@ fn opening_a_csv_file_again_goes_back_to_its_table() {
     w.click_cell("A2");
     w.keys("Bus\n");
     w.click("table-budget");
+    assert_eq!(open(&mut w), (first.clone(), count));
+    assert_eq!(w.input("A2"), "Bus");
+
+    // A rejected file must leave both the edited table and the last successful import intact.
+    std::fs::write(&path, ",".repeat(crate::engine::refs::MAX_COLS as usize)).unwrap();
+    assert_eq!(open(&mut w), (first.clone(), count));
+    std::fs::write(&path, "Item,Cost\nTrain,$84\n").unwrap();
     assert_eq!(open(&mut w), (first.clone(), count));
     assert_eq!(w.input("A2"), "Bus");
 
