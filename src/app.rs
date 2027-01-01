@@ -11,13 +11,12 @@ use crate::edit::Editing;
 use crate::engine::{Calc, Cell, Pos, Rect, Sheet, date};
 use crate::grid::{self, Band};
 use crate::samples;
-use crate::store::{self, Deleted, Doc, Selection};
+use crate::store::{self, Deleted, Doc, Revision, Selection};
 use crate::swipe::Swipe;
 
 pub const APP_ID: &str = "app.tables";
 /// Seconds of quiet after an edit before it's written.
 const SAVE_AFTER: f64 = 0.4;
-const UNDO_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Popover {
@@ -214,18 +213,29 @@ impl App {
 
     /// Runs one undoable change to the table at `i`, which then heads the list.
     pub fn change_at(&mut self, i: usize, tx: &mut Tx, f: impl FnOnce(&mut Sheet)) {
+        self.update_at(i, None, tx, f);
+    }
+
+    /// A rename and edits made together are one undo step.
+    pub fn update_at(
+        &mut self,
+        i: usize,
+        title: Option<&str>,
+        tx: &mut Tx,
+        f: impl FnOnce(&mut Sheet),
+    ) {
         let doc = &mut self.docs[i];
-        let before = (doc.sheet.clone(), doc.sel);
+        let before = doc.sheet.clone();
+        let title = title.filter(|t| *t != doc.title);
         f(&mut doc.sheet);
-        if doc.sheet == before.0 {
+        if title.is_none() && doc.sheet == before {
             return;
         }
-        doc.select(doc.sel);
-        doc.undo.push(before);
-        if doc.undo.len() > UNDO_LIMIT {
-            doc.undo.remove(0);
+        if let Some(title) = title.filter(|_| i == self.open) {
+            self.title = TextEdit::new(title);
         }
-        doc.redo.clear();
+        let old = title.map(|t| std::mem::replace(&mut doc.title, t.into()));
+        doc.remember(before, old);
         self.touched_at(i, tx);
     }
 
@@ -266,13 +276,18 @@ impl App {
         } else {
             (&mut doc.undo, &mut doc.redo)
         };
-        let Some((sheet, sel)) = from.pop() else {
+        let Some(Revision { sheet, sel, title }) = from.pop() else {
             return;
         };
-        to.push((
-            std::mem::replace(&mut doc.sheet, sheet),
-            std::mem::replace(&mut doc.sel, sel),
-        ));
+        let renamed = title.is_some();
+        to.push(Revision {
+            sheet: std::mem::replace(&mut doc.sheet, sheet),
+            sel: std::mem::replace(&mut doc.sel, sel),
+            title: title.map(|t| std::mem::replace(&mut doc.title, t)),
+        });
+        if renamed {
+            self.title = TextEdit::new(doc.title.clone());
+        }
         self.touched(tx);
         grid::reveal(self, self.sel().active, tx);
     }
@@ -460,11 +475,10 @@ impl App {
             self.title = TextEdit::new(title.clone());
         }
         let doc = &mut self.docs[i];
-        (doc.title, doc.modified) = (title, modified);
-        doc.undo
-            .push((std::mem::replace(&mut doc.sheet, sheet), doc.sel));
-        doc.redo.clear();
-        doc.select(doc.sel);
+        doc.modified = modified;
+        let old = (doc.title != title).then(|| std::mem::replace(&mut doc.title, title));
+        let before = std::mem::replace(&mut doc.sheet, sheet);
+        doc.remember(before, old);
         store::save(&mut self.prefs, doc);
         if i == self.open {
             self.recalc();
@@ -476,24 +490,8 @@ impl App {
     pub fn rename(&mut self, tx: &mut Tx) {
         let title = self.title.text.trim().to_string();
         if title != self.doc().title {
-            self.doc_mut().title = title;
-            self.touched(tx);
+            self.update_at(self.open, Some(&title), tx, |_| {});
         }
-    }
-
-    /// Names the table at `i`, unless the title field holds a name still being typed.
-    pub fn rename_at(&mut self, i: usize, title: &str, tx: &mut Tx) -> Result<(), String> {
-        if i == self.open {
-            if self.title.text.trim() != self.docs[i].title {
-                return Err("The person is renaming this table. Try again shortly.".into());
-            }
-            self.title = TextEdit::new(title);
-        }
-        if self.docs[i].title != title {
-            self.docs[i].title = title.into();
-            self.touched_at(i, tx);
-        }
-        Ok(())
     }
 
     /// The tables that match the search, in list order.
