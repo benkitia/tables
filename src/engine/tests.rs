@@ -122,6 +122,8 @@ fn errors_name_what_went_wrong() {
         ("=NOPE(1)", "#NAME?"),
         ("=nope", "#NAME?"),
         ("=SQRT(-1)", "#NUM!"),
+        ("=1E400", "#NUM!"),
+        ("=VLOOKUP(1,B1:C4,1E20)", "#NUM!"),
         ("=1+", "#ERROR!"),
         ("=SUM(1,2", "#ERROR!"),
         ("=SUM(1/0,2)", "#DIV/0!"),
@@ -137,6 +139,10 @@ fn functions_match_known_results() {
     check(&[
         ("=SUM(B2:B5)", "20"),
         ("=SUM(B:B)", "20"),
+        ("=SUM(A1:B5,TRUE,\"2\")", "23"),
+        ("=PRODUCT(B5:B8)", "0"),
+        ("=MIN(B2:B5)", "3"),
+        ("=MAX(B2:B5,1/0)", "#DIV/0!"),
         ("=sum(b2:b4, 5)", "25"),
         ("=AVERAGE(B2:B5)", "6.666666667"),
         ("=COUNT(A1:C5)", "7"),
@@ -144,6 +150,9 @@ fn functions_match_known_results() {
         ("=COUNTBLANK(A1:C5)", "1"),
         ("=MEDIAN(C2:C5)", "1.75"),
         ("=MODE(1,2,2,3,3)", "2"),
+        ("=MODE(3,2,2,3)", "3"),
+        ("=MODE(-0,0,1)", "0"),
+        ("=MODE(1,2,3)", "#N/A"),
         ("=STDEV(2,4,4,4,5,5,7,9)", "2.138089935"),
         ("=LARGE(C2:C5,2)", "2"),
         ("=SMALL(C2:C5,2)", "1.5"),
@@ -158,6 +167,11 @@ fn functions_match_known_results() {
         ("=AVERAGEIF(B2:B5,\">3\",C2:C5)", "1.125"),
         ("=MAXIFS(C2:C5,B2:B5,\"<8\")", "1.5"),
         ("=ROUND(1.005,2)", "1.01"),
+        ("=ROUND(-1.005,2)", "-1.01"),
+        ("=ROUND(500000000000000,0)-500000000000000", "0"),
+        ("=ROUNDUP(1E-10,0)", "1"),
+        ("=INT(-1E-10)", "-1"),
+        ("=INT(0.9999999999)", "0"),
         ("=ROUND(-2.5,0)", "-3"),
         ("=ROUND(1234.5,-2)", "1200"),
         ("=ROUNDUP(3.141,2)", "3.15"),
@@ -210,6 +224,21 @@ fn functions_match_known_results() {
 }
 
 #[test]
+fn conditional_totals_include_blanks_outside_the_used_area() {
+    check(&[
+        ("=COUNTIF(A2:A10,\"\")", "5"),
+        ("=COUNTIF(B:B,\"\")", "99996"),
+        ("=COUNTIFS(A1:A10,\"\",B1:B10,\"\")", "5"),
+        ("=COUNTIFS(D2:D10,\"\",B1:B9,\"<>3\")", "8"),
+        ("=SUMIF(D90:D93,\"\",B2:B5)", "20"),
+        ("=SUMIFS(C2:C3,B2:B4,7)", "#VALUE!"),
+        ("=AVERAGEIFS(B2:C3,B2:B5,7)", "#VALUE!"),
+    ]);
+    let s = sheet(&[("A1", "=\"\""), ("B1", "=COUNTIF(A1:A3,\"\")")]);
+    assert_eq!(shown(&s, "B1"), "3");
+}
+
+#[test]
 fn dates_are_serial_numbers() {
     assert_eq!(
         date::serial(1900, 3, 1),
@@ -226,11 +255,29 @@ fn dates_are_serial_numbers() {
         ("=EOMONTH(DATE(2023,1,15),1)", "Feb 28, 2023"),
         ("=DATE(2026,12,25)-TODAY()", "4"),
         ("=TODAY()+4", "Dec 25, 2026"),
+        ("=TODAY()+1/24", "Dec 21, 2026 1:00 AM"),
+        ("=HOUR(TODAY()+1/24)", "1"),
+        ("=MINUTE(TODAY()+1/24)", "0"),
+        ("=WEEKDAY(-1E30)", "#NUM!"),
         ("=WEEKDAY(TODAY())", "2"),
         ("=WEEKDAY(TODAY(),2)", "1"),
         ("=NETWORKDAYS(DATE(2026,12,21),DATE(2027,1,3))", "10"),
         ("=NETWORKDAYS(DATE(2026,12,19),DATE(2026,12,21))", "1"),
         ("=YEAR(TODAY())*100+MONTH(TODAY())", "202612"),
+    ]);
+}
+
+#[test]
+fn joins_keep_requested_blanks_and_limit_the_finished_text() {
+    check(&[
+        ("=TEXTJOIN(\",\",FALSE,B2:B5)", "3,10,7,"),
+        ("=TEXTJOIN(\":\",FALSE,D1:D3)", "::"),
+        ("=TEXTJOIN(\"-\",FALSE,B4:C5)", "7-0.25--4"),
+        ("=TEXTJOIN(\"-\",TRUE,B4:C5)", "7-0.25-4"),
+        ("=TEXTJOIN(\"-\",FALSE,D:D)", "#VALUE!"),
+        ("=LEN(REPT(\"x\",16384)&REPT(\"y\",16384))", "32768"),
+        ("=REPT(\"x\",16384)&REPT(\"y\",16385)", "#VALUE!"),
+        ("=LEN(SUBSTITUTE(REPT(\"a\",20000),\"a\",\"b\"))", "20000"),
     ]);
 }
 
@@ -276,6 +323,8 @@ fn typed_text_becomes_the_value_it_looks_like() {
         ("9 March 2026", "Mar 9, 2026"),
         ("2026-02-30", "2026-02-30"),
         ("1,2", "1,2"),
+        ("1.2,3", "1.2,3"),
+        ("1e1,2", "1e1,2"),
         ("inf", "inf"),
         ("555-1234", "555-1234"),
         ("12345678901", "12345678901"),
@@ -356,6 +405,9 @@ fn a_very_long_chain_of_formulas_computes() {
     s.enter(Pos::new(1, 0), "=A20000");
     assert_eq!(calc(&s).value(Pos::new(1, 0)), Value::Num(20_000.0));
     let nested = format!("={}1{}", "(".repeat(5000), ")".repeat(5000));
+    assert_eq!(show(&format!("=1{}", "%".repeat(5000))), "#ERROR!");
+    let chain = "+1".repeat(150);
+    assert_eq!(show(&format!("=(1{chain}){chain}")), "#ERROR!");
     assert_eq!(
         show(&nested),
         "#ERROR!",

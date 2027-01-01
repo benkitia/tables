@@ -123,7 +123,11 @@ impl Env<'_> {
                 Value::num(a.as_num()? / d)
             }
             Op::Pow => Value::num(a.as_num()?.powf(b.as_num()?)),
-            Op::Concat => Value::text(format!("{}{}", a.as_text()?, b.as_text()?)),
+            Op::Concat => {
+                let (a, b) = (a.as_text()?, b.as_text()?);
+                functions::check_len(a.len() + b.len())?;
+                Value::text(format!("{a}{b}"))
+            }
             Op::Eq => Value::Bool(a.compare(b).is_eq()),
             Op::Ne => Value::Bool(a.compare(b).is_ne()),
             Op::Lt => Value::Bool(a.compare(b).is_lt()),
@@ -172,19 +176,14 @@ impl Env<'_> {
                     | "ABS" | "LARGE" | "SMALL" | "STDEV" | "SUMIFS" | "AVERAGEIFS" | "MINIFS"
                     | "MAXIFS" | "INDEX" => first(0, 1),
                     "SUMIF" | "AVERAGEIF" => first(if args.len() > 2 { 2 } else { 0 }, args.len()),
-                    "SUMPRODUCT" if first(0, args.len()) != Auto => {
-                        let all: Vec<_> = args.iter().map(|a| self.format_of(a)).collect();
-                        if all.contains(&Currency) {
-                            Currency
-                        } else {
-                            Auto
-                        }
-                    }
+                    "SUMPRODUCT" if args.iter().any(|a| self.format_of(a) == Currency) => Currency,
                     "IF" => first(1, 3),
                     "CHOOSE" | "IFS" => first(1, 2),
                     "XLOOKUP" => first(2, 3),
                     "VLOOKUP" => match (args.get(1), args.get(2)) {
-                        (Some(Expr::Ref(r)), Some(Expr::Num(n))) if *n >= 1.0 => {
+                        (Some(Expr::Ref(r)), Some(Expr::Num(n)))
+                            if *n >= 1.0 && n.floor() <= f64::from(r.rect().cols()) =>
+                        {
                             let r = r.rect();
                             let col = r.min.col + *n as u32 - 1;
                             self.range_format(Rect::new(

@@ -266,7 +266,7 @@ pub fn parse(src: &str) -> Result<Expr, ErrorKind> {
         i: 0,
         depth: 0,
     };
-    let e = p.binary(0)?;
+    let (e, _) = p.binary(0)?;
     if p.i == toks.len() {
         Ok(e)
     } else {
@@ -280,8 +280,14 @@ struct Parser<'a> {
     depth: u32,
 }
 
-/// Deeper nesting than any person types; bounds the parser's and evaluator's recursion.
+/// Bounds the parser's recursion through parentheses and prefix operators.
 const MAX_DEPTH: u32 = 64;
+
+/// The evaluator also recurses through chains the parser built in a loop. Limit
+/// the height of the whole expression, even when the chains are nested.
+fn deeper(height: u32) -> Result<u32, ErrorKind> {
+    (height < 256).then_some(height + 1).ok_or(ErrorKind::Parse)
+}
 
 impl Parser<'_> {
     fn peek(&self) -> Option<&Tok> {
@@ -294,9 +300,8 @@ impl Parser<'_> {
         hit
     }
 
-    fn binary(&mut self, min: u8) -> Result<Expr, ErrorKind> {
-        let mut lhs = self.unary()?;
-        let mut links = 0;
+    fn binary(&mut self, min: u8) -> Result<(Expr, u32), ErrorKind> {
+        let (mut lhs, mut height) = self.unary()?;
         while let Some(&Tok::Op(op)) = self.peek() {
             let prec = match op {
                 Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => 1,
@@ -308,45 +313,46 @@ impl Parser<'_> {
             if prec <= min {
                 break;
             }
-            links += 1;
-            if links > 256 {
-                return Err(ErrorKind::Parse);
-            }
             self.i += 1;
-            let rhs = self.binary(prec)?;
+            let (rhs, right) = self.binary(prec)?;
+            height = deeper(height.max(right))?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
-        Ok(lhs)
+        Ok((lhs, height))
     }
 
-    fn unary(&mut self) -> Result<Expr, ErrorKind> {
+    fn unary(&mut self) -> Result<(Expr, u32), ErrorKind> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(ErrorKind::Parse);
         }
         let e = if self.eat(&Tok::Op(Op::Sub)) {
-            Expr::Neg(Box::new(self.unary()?))
+            let (e, h) = self.unary()?;
+            (Expr::Neg(Box::new(e)), deeper(h)?)
         } else if self.eat(&Tok::Op(Op::Add)) {
-            Expr::Plus(Box::new(self.unary()?))
+            let (e, h) = self.unary()?;
+            (Expr::Plus(Box::new(e)), deeper(h)?)
         } else {
-            let mut e = self.primary()?;
+            let (mut e, mut h) = self.primary()?;
             while self.eat(&Tok::Percent) {
+                h = deeper(h)?;
                 e = Expr::Percent(Box::new(e));
             }
-            e
+            (e, h)
         };
         self.depth -= 1;
         Ok(e)
     }
 
-    fn primary(&mut self) -> Result<Expr, ErrorKind> {
+    fn primary(&mut self) -> Result<(Expr, u32), ErrorKind> {
         let tok = self.peek().cloned().ok_or(ErrorKind::Parse)?;
         self.i += 1;
         match tok {
-            Tok::Num(n) => Ok(Expr::Num(n)),
-            Tok::Str(s) => Ok(Expr::Str(s)),
-            Tok::Err(e) => Ok(Expr::Err(e)),
-            Tok::Ref(r) => Ok(Expr::Ref(r)),
+            Tok::Num(n) if n.is_finite() => Ok((Expr::Num(n), 0)),
+            Tok::Num(_) => Ok((Expr::Err(ErrorKind::Num), 0)),
+            Tok::Str(s) => Ok((Expr::Str(s), 0)),
+            Tok::Err(e) => Ok((Expr::Err(e), 0)),
+            Tok::Ref(r) => Ok((Expr::Ref(r), 0)),
             Tok::Open => {
                 let e = self.binary(0)?;
                 if self.eat(&Tok::Close) {
@@ -357,16 +363,19 @@ impl Parser<'_> {
             }
             Tok::Name(name) if self.eat(&Tok::Open) => {
                 let mut args = Vec::new();
+                let mut height = 0;
                 if self.eat(&Tok::Close) {
-                    return Ok(Expr::Call(name, args));
+                    return Ok((Expr::Call(name, args), deeper(height)?));
                 }
                 loop {
-                    args.push(match self.peek() {
-                        Some(Tok::Comma | Tok::Close) => Expr::Missing,
+                    let (arg, h) = match self.peek() {
+                        Some(Tok::Comma | Tok::Close) => (Expr::Missing, 0),
                         _ => self.binary(0)?,
-                    });
+                    };
+                    height = height.max(h);
+                    args.push(arg);
                     if self.eat(&Tok::Close) {
-                        return Ok(Expr::Call(name, args));
+                        return Ok((Expr::Call(name, args), deeper(height)?));
                     }
                     if !self.eat(&Tok::Comma) {
                         return Err(ErrorKind::Parse);
@@ -374,9 +383,9 @@ impl Parser<'_> {
                 }
             }
             Tok::Name(name) => match name.as_str() {
-                "TRUE" => Ok(Expr::Bool(true)),
-                "FALSE" => Ok(Expr::Bool(false)),
-                _ => Ok(Expr::Err(ErrorKind::Name)),
+                "TRUE" => Ok((Expr::Bool(true), 0)),
+                "FALSE" => Ok((Expr::Bool(false), 0)),
+                _ => Ok((Expr::Err(ErrorKind::Name), 0)),
             },
             _ => Err(ErrorKind::Parse),
         }
