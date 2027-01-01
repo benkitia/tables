@@ -219,6 +219,27 @@ fn escape_and_undo_give_back_what_was_there() {
 }
 
 #[test]
+fn undoing_a_typed_entry_restores_the_grid_extent_and_format() {
+    let mut app = App::with(Prefs::memory());
+    let mut tx = rune::Tx::default();
+    app.new_doc("", Default::default(), &mut tx);
+    let corner = pos("Z200");
+    app.select(corner, corner);
+    let before = app.sheet().clone();
+    app.begin_edit(crate::edit::Place::Cell, Some("15%"), &mut tx);
+    app.commit(&mut tx);
+    let after = app.sheet().clone();
+    assert!(after.cols() > before.cols() && after.rows() > before.rows());
+    app.command("bold", &mut tx);
+    app.undo(&mut tx, false);
+    assert_eq!(app.sheet(), &after);
+    app.undo(&mut tx, false);
+    assert_eq!(app.sheet(), &before);
+    app.undo(&mut tx, true);
+    assert_eq!(app.sheet(), &after);
+}
+
+#[test]
 fn a_copied_formula_follows_its_new_place_and_a_cut_one_does_not() {
     let mut w = Window::blank();
     w.keys("1\t10\t=A1+$B$1\n2\n");

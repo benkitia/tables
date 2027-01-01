@@ -10,7 +10,7 @@ use std::{
 use rune::prefs::Prefs;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Cell, Pos, Sheet, Style};
+use crate::engine::{Cell, Pos, Sheet, Style, sheet::Snapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::Synced;
 
@@ -18,7 +18,7 @@ const UNDO_LIMIT: usize = 200;
 
 /// Only a change that renamed the table swaps its title on undo.
 pub struct Revision {
-    pub sheet: Sheet,
+    pub snapshot: Snapshot,
     pub sel: Selection,
     pub title: Option<String>,
 }
@@ -82,9 +82,9 @@ impl Doc {
     }
 
     /// Keeps one undo step for an edit, including versions taken from the folder.
-    pub fn remember(&mut self, sheet: Sheet, title: Option<String>) {
+    pub fn remember(&mut self, snapshot: Snapshot, title: Option<String>) {
         self.undo.push(Revision {
-            sheet,
+            snapshot,
             sel: self.sel,
             title,
         });
