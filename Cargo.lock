@@ -140,6 +140,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
+name = "renamore"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8b7c9aac879193c36132f459ca90d75eff51c50cdbbb860f875270ff70ea720"
+
+[[package]]
 name = "rune"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=22b484a2f18bfcabee83166f44f3e084381db019#22b484a2f18bfcabee83166f44f3e084381db019"
@@ -1010,6 +1016,8 @@ dependencies = [
 name = "tables"
 version = "0.2.1"
 dependencies = [
+ "libc",
+ "renamore",
  "rune",
  "rune-kit",
  "serde",
