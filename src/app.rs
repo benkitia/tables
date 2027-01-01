@@ -180,6 +180,7 @@ impl App {
             #[cfg(target_arch = "wasm32")]
             browser: browser::State {
                 indexes: store::indexes(&prefs),
+                replay: !browser::drafts().is_empty(),
                 ..Default::default()
             },
             prefs,
@@ -201,14 +202,14 @@ impl App {
         if !opening && app.browser.indexes.1 != store::deleted_list(&app.deleted) {
             app.queue(browser::Write::Prune);
         }
-        if fresh {
-            #[cfg(target_arch = "wasm32")]
+        #[cfg(target_arch = "wasm32")]
+        if fresh || app.browser.replay {
             app.queue(browser::Write::Save);
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                app.unsaved = app.docs.iter().map(|d| d.id.clone()).collect();
-                app.save();
-            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if fresh {
+            app.unsaved = app.docs.iter().map(|d| d.id.clone()).collect();
+            app.save();
         }
         #[cfg(not(target_arch = "wasm32"))]
         app.load_link();
@@ -445,6 +446,9 @@ impl App {
             return;
         }
         self.unsaved.clear();
+        // A later trash action in this batch can fail independently.
+        #[cfg(target_arch = "wasm32")]
+        self.finish_drafts();
         #[cfg(not(target_arch = "wasm32"))]
         self.tables_saved();
     }

@@ -50,12 +50,14 @@ fn build(init: fn() -> App) -> rune::App<App> {
     let app = rune::App::new(spec(init))
         .titlebar(Titlebar::new(ui::BAR_H))
         .on_popup_menu(|s: &mut App, request, _| s.menu = Some(request))
-        .on_close(App::settle)
-        .on_quit(App::settle);
+        .on_close(App::settle);
+    #[cfg(target_arch = "wasm32")]
+    let app = app.on_quit(App::pagehide);
     #[cfg(not(target_arch = "wasm32"))]
     let app = menus()
         .into_iter()
         .fold(app, rune::App::menu_item)
+        .on_quit(App::settle)
         .on_quit_request(quit_requested)
         .on_open_files(|s, paths, tx| {
             for path in paths {
