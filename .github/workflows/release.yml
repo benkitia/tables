@@ -22,7 +22,7 @@ jobs:
           fetch-depth: 0
 
       - name: Check the tag matches the app's version
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+        run: grep -Fqx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

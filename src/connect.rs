@@ -1,9 +1,8 @@
 //! Adds Tables to the desktop apps that can use its tools, by editing the settings file where each
 //! lists its MCP servers. Everything else in those files is left as it was.
 
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -267,7 +266,8 @@ impl Connect {
         if current == text {
             return Ok(());
         }
-        replace(&path, &text).map_err(|e| format!("Couldn’t save its settings: {e}"))
+        crate::files::replace(&path, &text, 0o600)
+            .map_err(|e| format!("Couldn’t save its settings: {e}"))
     }
 }
 
@@ -286,30 +286,6 @@ fn read(path: &Path) -> Result<String, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         text => text.map_err(|e| format!("Couldn’t read its settings: {e}")),
     }
-}
-
-/// Swaps in a finished file with the permissions the old one had, since these can hold keys.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
-    // A link, as people who sync their settings have, stays one.
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let mode = fs::metadata(&path).map_or(0o600, |m| m.permissions().mode());
-    let part = path.with_file_name(format!(".tables-{}.tmp", std::process::id()));
-    let write = || {
-        let mut options = OpenOptions::new();
-        let mut file = options
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&part)?;
-        file.write_all(text.as_bytes())?;
-        file.set_permissions(Permissions::from_mode(mode))?;
-        file.sync_all()?;
-        fs::rename(&part, &path)
-    };
-    write().inspect_err(|_| drop(fs::remove_file(&part)))
 }
 
 #[cfg(test)]
